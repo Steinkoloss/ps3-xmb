@@ -178,6 +178,7 @@ void OriginalDisplay::build() {
     } else
         passes.append(final);
     display_ = std::make_unique<Renderer>(shaders,graph(passes),reference_);
+    display_->particleScale(sparkles_);
     const auto& textures = constants_.textures;
     display_->texture("stripes",QSize(textures[0].width,textures[0].height),textures[0].rgba.data());
     display_->texture("encode",QSize(textures[1].width,textures[1].height),textures[1].rgba.data());

@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QRectF>
 #include <QSize>
+#include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
@@ -26,6 +27,9 @@ public:
     void particles(const std::vector<float>& records);
     // Firmware draw mask: a particle pass draws when its "particleBit" is set.
     void particleMask(unsigned mask) { particleMask_ = mask; }
+    // Sparkle intensity: particle passes add scale x their colour (1 is the original, 0 skips
+    // the draw). Their targets are floating point, so the blend constant is not clamped to 1.
+    void particleScale(float scale) { particleScale_ = std::max(0.0f, scale); }
     void texture(const QString& name, QSize size, const void* rgba, bool floating = false, bool rectangle = false);
     void uniform(const QString& pass, const QString& parameter, const QJsonArray& values);
     void fragmentUniform(const QString& pass, const QString& parameter, const QJsonArray& values);
@@ -67,6 +71,7 @@ private:
     Target mappedTarget_;
     GLuint mappedProgram_=0, mappedQuad_=0;
     unsigned particleMask_=~0u;
+    float particleScale_=1;
     Target readTarget_;
     GLuint readBuffer_=0;
     GLsync readFence_=nullptr;

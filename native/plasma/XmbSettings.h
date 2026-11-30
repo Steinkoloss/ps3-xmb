@@ -16,6 +16,8 @@ class XmbSettings : public QObject {
     Q_PROPERTY(bool glints READ glints WRITE setGlints NOTIFY changed)
     Q_PROPERTY(QString sceneAxis READ sceneAxis WRITE setSceneAxis NOTIFY changed)
     Q_PROPERTY(bool cursor READ cursor WRITE setCursor NOTIFY changed)
+    Q_PROPERTY(int frameRate READ frameRate WRITE setFrameRate NOTIFY changed)
+    Q_PROPERTY(int sparkles READ sparkles WRITE setSparkles NOTIFY changed)
     // False until something has been stored; the first screen then seeds it from its own settings.
     Q_PROPERTY(bool stored READ stored NOTIFY changed)
 public:
@@ -26,6 +28,8 @@ public:
     bool glints() const { return value("Glints", true).toBool(); }
     QString sceneAxis() const { return value("SceneAxis", QStringLiteral("auto")).toString(); }
     bool cursor() const { return value("Cursor", true).toBool(); }
+    int frameRate() const { return value("FrameRate", 60).toInt(); }
+    int sparkles() const { return value("Sparkles", 100).toInt(); }
     bool stored() const;
     void setPreset(const QString& v) { set("Preset", v); }
     void setMonth(int v) { set("Month", v); }
@@ -33,6 +37,8 @@ public:
     void setGlints(bool v) { set("Glints", v); }
     void setSceneAxis(const QString& v) { set("SceneAxis", v); }
     void setCursor(bool v) { set("Cursor", v); }
+    void setFrameRate(int v) { set("FrameRate", v); }
+    void setSparkles(int v) { set("Sparkles", v); }
 signals:
     void changed();
 private:

@@ -19,10 +19,14 @@ Download `PS3-XMB-Setup.exe` from the [latest release](https://github.com/Steink
 and run it (no administrator rights needed). Windows may say "Windows protected your PC" because
 the installer isn't code-signed: click **More info**, then **Run anyway**. On first start the app
 asks to download Sony's PS3 system software (about 200 MB, from Sony) and takes the renderer's
-data from it, then draws the background behind the desktop icons across all monitors. It pauses
-while a fullscreen app or game is in front and starts with Windows. The tray icon has Pause, Cursor
-moves the sparkles (off matches the console), a fixed Month colour or Time of day, Start with
-Windows and Quit. It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012 on).
+data from it, then draws the background behind the desktop icons across all monitors and starts
+with Windows. It pauses on its own when nobody can see it move: windows cover every screen, the PC
+is locked, or the displays are off. The tray icon has Pause, Pause automatically (behind
+fullscreen apps and games, which is on by default; when a window is maximized; on battery power),
+Frame rate (10-60 fps), Sparkles (off to 200%), Cursor moves the sparkles (off matches the
+console), a fixed Month colour or Time of day, Start with Windows and Quit. Hovering over the
+icon shows why it is paused. It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012
+on).
 
 ### Linux (KDE Plasma 6)
 
@@ -57,7 +61,7 @@ unknown), and screens that touch in the display settings touch in the scene, ali
 nearer edge. The scene's axis runs along the line through the screen centres, snapped to
 exactly horizontal or vertical within 20° (setting "Across screens": Automatic, Always level,
 Exact angle). It follows layout changes live. Settings are shared by all screens
-(`~/.config/ps3-xmb.conf`).
+(`~/.config/ps3-xmb.conf`), including Frame rate (10-60 fps) and Sparkles (off to 200%).
 
 ## Development
 

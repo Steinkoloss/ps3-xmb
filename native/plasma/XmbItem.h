@@ -23,7 +23,8 @@ class XmbItem : public QQuickFramebufferObject {
     // 0-24, or negative to follow the system clock.
     Q_PROPERTY(double hour READ hour WRITE setHour NOTIFY timeChanged)
     Q_PROPERTY(bool running READ running WRITE setRunning NOTIFY runningChanged)
-    // Simulation updates per second (1-60); the simulation itself stays real-time.
+    // Frames per second (10-60); the simulation itself stays real-time. One simulation serves
+    // every screen, so the last screen to set it decides.
     Q_PROPERTY(int frameRate READ frameRate WRITE setFrameRate NOTIFY frameRateChanged)
     // Original glint pass (particles_second).
     Q_PROPERTY(bool glints READ glints WRITE setGlints NOTIFY glintsChanged)
@@ -32,6 +33,8 @@ class XmbItem : public QQuickFramebufferObject {
     Q_PROPERTY(QString sceneAxis READ sceneAxis WRITE setSceneAxis NOTIFY sceneAxisChanged)
     // The cursor nudging the flakes and the weave (not on the console).
     Q_PROPERTY(bool cursor READ cursor WRITE setCursor NOTIFY cursorChanged)
+    // Sparkle intensity: 1 is the console's, 0 draws none, up to 2.
+    Q_PROPERTY(double sparkles READ sparkles WRITE setSparkles NOTIFY sparklesChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
 public:
     explicit XmbItem(QQuickItem* parent = nullptr);
@@ -56,6 +59,8 @@ public:
     void setCursor(bool enabled) { if (enabled == cursor_) return; cursor_ = enabled; emit cursorChanged(); }
     void setSceneAxis(const QString& mode);
     void setFrameRate(int rate);
+    double sparkles() const { return sparkles_; }
+    void setSparkles(double scale);
     QString error() const { return error_; }
 
     std::shared_ptr<XmbChannel> channel() const;
@@ -69,6 +74,7 @@ signals:
     void glintsChanged();
     void sceneAxisChanged();
     void cursorChanged();
+    void sparklesChanged();
     void errorChanged();
 protected:
     void componentComplete() override;
@@ -90,6 +96,7 @@ private:
     bool glints_ = true;
     QString sceneAxis_ = QStringLiteral("auto");
     bool cursor_ = true;
+    double sparkles_ = 1;
     int retryDelay_ = 2;
     std::shared_ptr<XmbSimulator> simulator_;
 };

@@ -6,6 +6,7 @@
 //   ps3-xmb [--window] [--import PS3UPDAT.PUP] [--snapshot frame.png]
 // It needs OpenGL 4.3 from the graphics driver and says so when the driver has less.
 #include "OriginalScene.h"
+#include "DesktopState.h"
 #include <QActionGroup>
 #include <QApplication>
 #include <QCommandLineParser>
@@ -35,6 +36,7 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QSettings>
+#include <QSlider>
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QSysInfo>
@@ -42,11 +44,15 @@
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWidgetAction>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #ifdef _WIN32
 #include <windows.h>
+#include <timeapi.h>
 #endif
 
 namespace {
@@ -136,7 +142,8 @@ bool fullscreenAppInFront(WId own) {
     GetClassNameW(root ? root : front, name, 64);
     if (!wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW")) return false;
     RECT window;
-    MONITORINFO monitor{sizeof monitor};
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
     if (!GetWindowRect(front, &window) || !GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST), &monitor))
         return false;
     const bool covers = window.left <= monitor.rcMonitor.left && window.top <= monitor.rcMonitor.top &&
@@ -151,8 +158,6 @@ bool fullscreenAppInFront(WId own) {
     }
     return covers;
 }
-#else
-bool fullscreenAppInFront(WId) { return false; }
 #endif
 
 QRect virtualDesktop() {
@@ -163,19 +168,36 @@ QRect virtualDesktop() {
 
 class Wallpaper final : public QOpenGLWindow {
 public:
-    explicit Wallpaper(QString data, QString snapshot = {}) : data_(std::move(data)), snapshot_(std::move(snapshot)) {}
+    explicit Wallpaper(QString data, QString snapshot = {}) : data_(std::move(data)), snapshot_(std::move(snapshot)) {
+        frameTimer_.setSingleShot(true);
+        frameTimer_.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&frameTimer_, &QTimer::timeout, this, [this] { update(); });
+        pace_.start();
+    }
     ~Wallpaper() override { makeCurrent(); scene_.reset(); doneCurrent(); }
     void setPaused(bool paused) {
         if (paused == paused_) return;
         paused_ = paused;
-        if (!paused_) { clock_.restart(); update(); }
+        if (paused_) frameTimer_.stop();
+        else { clock_.restart(); due_ = pace_.nsecsElapsed(); update(); }
     }
     bool paused() const { return paused_; }
     // The cursor nudging the flakes (not on the console) and a fixed month (1-12, 0 follows the
     // calendar) or hour (0-24, negative follows the clock).
     void setCursorPush(bool on) { cursorPush_ = on; }
     void setTime(int month, double hour) { month_ = month; hour_ = hour; minutes_.invalidate(); update(); }
+    // Frames per second (10-60; the motion stays real-time) and sparkle intensity (1 = original).
+    void setFrameRate(int rate) { frameRate_ = std::clamp(rate, 10, 60); }
+    void setSparkles(float scale) { sparkles_ = scale; if (scene_) scene_->setSparkles(scale); update(); }
 private:
+    // Next frame: at the display's refresh rate (vsync paces it) or, below it, on a timer.
+    void scheduleFrame() {
+        const double refresh = screen() ? screen()->refreshRate() : 60;
+        if (frameRate_ >= refresh - 0.5) { update(); return; }
+        const qint64 now = pace_.nsecsElapsed();
+        due_ = std::max(due_ + qint64(1e9 / frameRate_), now);
+        frameTimer_.start(int((due_ - now) / 1000000));
+    }
     bool event(QEvent* event) override {
         switch (event->type()) {
         case QEvent::Close: qInfo("Window: close requested"); break;
@@ -192,6 +214,7 @@ private:
             scene_ = std::make_unique<OriginalScene>(data.filePath("shaders"), data.filePath("reference"),
                 data.filePath("cpu"), QString(), "clock", month_ > 0 ? unsigned(month_) : unsigned(QDate::currentDate().month()),
                 hour_ >= 0 ? hour_ : hourNow());
+            scene_->setSparkles(sparkles_);
             clock_.start();
         } catch (const std::exception& error) {
             qCritical("Could not start: %s", error.what());
@@ -234,9 +257,14 @@ private:
             QApplication::exit(1);
             return;
         }
-        if (!paused_) update();
+        if (!paused_) scheduleFrame();
     }
     QString data_, snapshot_;
+    QTimer frameTimer_;
+    QElapsedTimer pace_;
+    qint64 due_ = 0;
+    int frameRate_ = 60;
+    float sparkles_ = 1;
     qint64 spent_ = 0;
     unsigned counted_ = 0;
     unsigned frames_ = 0;
@@ -326,6 +354,34 @@ QIcon trayIcon() {
     painter.setPen(QPen(QColor(230, 240, 255), 5, Qt::SolidLine, Qt::RoundCap));
     painter.drawPath(wave);
     return QIcon(pixmap);
+}
+
+// A labelled slider inside the tray menu; `changed` gets the value (snapped to `step`).
+QWidgetAction* sliderAction(QMenu* menu, const std::function<QString(int)>& label, int from, int to, int step, int value,
+                            const std::function<void(int)>& changed) {
+    auto* widget = new QWidget;
+    auto* layout = new QVBoxLayout(widget);
+    layout->setContentsMargins(28, 4, 16, 4);
+    layout->setSpacing(2);
+    auto* text = new QLabel(label(value));
+    auto* slider = new QSlider(Qt::Horizontal);
+    slider->setRange(from, to);
+    slider->setSingleStep(step);
+    slider->setPageStep(step * 5);
+    slider->setValue(value);
+    slider->setMinimumWidth(180);
+    layout->addWidget(text);
+    layout->addWidget(slider);
+    QObject::connect(slider, &QSlider::valueChanged, slider, [=](int v) {
+        const int snapped = from + (v - from + step / 2) / step * step;
+        if (snapped != v) { slider->setValue(snapped); return; }
+        text->setText(label(v));
+        changed(v);
+    });
+    auto* action = new QWidgetAction(menu);
+    action->setDefaultWidget(widget);
+    menu->addAction(action);
+    return action;
 }
 
 void setStartWithWindows(bool enabled) {
@@ -469,6 +525,30 @@ int main(int argc, char** argv) {
     pause->setCheckable(true);
     // Options, kept between starts (HKCU\Software\PS3 XMB).
     QSettings options("PS3 XMB", "PS3 XMB");
+    const auto option = [&](QMenu* in, const QString& text, const QString& key, bool fallback) {
+        auto* action = in->addAction(text);
+        action->setCheckable(true);
+        action->setChecked(options.value(key, fallback).toBool());
+        QObject::connect(action, &QAction::toggled, [&options, key](bool on) { options.setValue(key, on); });
+        return action;
+    };
+    auto* autoPause = menu.addMenu("Pause automatically");
+    auto* pauseFullscreen = option(autoPause, "Behind fullscreen apps and games", "PauseFullscreen", true);
+    auto* pauseMaximized = option(autoPause, "When a window is maximized (all screens)", "PauseMaximized", false);
+    auto* pauseBattery = option(autoPause, "On battery power", "PauseBattery", false);
+    autoPause->addSeparator();
+    autoPause->addAction("Always: when windows cover every screen,")->setEnabled(false);
+    autoPause->addAction("the PC is locked or the displays are off")->setEnabled(false);
+    menu.addSeparator();
+    wallpaper.setFrameRate(options.value("FrameRate", 60).toInt());
+    sliderAction(&menu, [](int v) { return QString("Frame rate: %1 fps").arg(v); }, 10, 60, 1,
+                 std::clamp(options.value("FrameRate", 60).toInt(), 10, 60),
+                 [&](int v) { options.setValue("FrameRate", v); wallpaper.setFrameRate(v); });
+    wallpaper.setSparkles(std::clamp(options.value("Sparkles", 100).toInt(), 0, 200) / 100.0f);
+    sliderAction(&menu, [](int v) { return v ? QString("Sparkles: %1%").arg(v) : QString("Sparkles: off"); }, 0, 200, 5,
+                 std::clamp(options.value("Sparkles", 100).toInt(), 0, 200),
+                 [&](int v) { options.setValue("Sparkles", v); wallpaper.setSparkles(v / 100.0f); });
+    menu.addSeparator();
     auto* cursor = menu.addAction("Cursor moves the sparkles");
     cursor->setCheckable(true);
     cursor->setChecked(options.value("Cursor", true).toBool());
@@ -511,16 +591,41 @@ int main(int argc, char** argv) {
                          QSystemTrayIcon::Information, 6000);
     QObject::connect(autostart, &QAction::toggled, [](bool on) { setStartWithWindows(on); });
     QObject::connect(quit, &QAction::triggered, &application, &QApplication::quit);
-    // Paused by hand, or while a fullscreen app (a game, a video) is in front.
+    // Paused by hand, or automatically while nobody would see it move. --snapshot (testing) only
+    // logs what would pause it.
     QTimer watch;
+    QString pauseReason = "?";
+#ifdef _WIN32
+    desktop_state::watchDisplays();
+    timeBeginPeriod(1);   // frame-rate limit: timers to the millisecond
+#endif
     const auto follow = [&] {
-        const bool paused = pause->isChecked() || fullscreenAppInFront(wallpaper.winId());
-        if (paused != wallpaper.paused()) qInfo(paused ? "Paused" : "Running");
-        wallpaper.setPaused(paused);
+        QString reason;
+#ifdef _WIN32
+        const auto covered = desktop_state::coverage(GetAncestor(HWND(wallpaper.winId()), GA_ROOT));
+        if (pause->isChecked()) reason = "paused by hand";
+        else if (desktop_state::sessionLocked()) reason = "PC locked";
+        else if (desktop_state::displaysOff()) reason = "displays off";
+        else if (pauseBattery->isChecked() && desktop_state::onBattery()) reason = "on battery power";
+        else if (pauseFullscreen->isChecked() && fullscreenAppInFront(wallpaper.winId())) reason = "fullscreen app in front";
+        else if (covered.screens && covered.covered == covered.screens) reason = "windows cover every screen";
+        else if (pauseMaximized->isChecked() && covered.covered) reason = "a window covers a screen";
+#else
+        (void)pauseFullscreen; (void)pauseMaximized; (void)pauseBattery;
+        if (pause->isChecked()) reason = "paused by hand";
+#endif
+        if (reason == pauseReason) return;
+        pauseReason = reason;
+        if (reason.isEmpty()) qInfo("Running");
+        else qInfo("Paused: %s", qPrintable(reason));
+        tray.setToolTip(reason.isEmpty() ? QString("PS3 XMB") : QString("PS3 XMB (paused: %1)").arg(reason));
+        if (parser.value("snapshot").isEmpty()) wallpaper.setPaused(!reason.isEmpty());
     };
     QObject::connect(&watch, &QTimer::timeout, follow);
-    QObject::connect(pause, &QAction::toggled, follow);
-    watch.start(1000);
+    for (auto* action : {pause, pauseFullscreen, pauseMaximized, pauseBattery})
+        QObject::connect(action, &QAction::toggled, follow);
+    watch.start(500);
+    follow();
 
     QObject::connect(&application, &QGuiApplication::lastWindowClosed, [] { qInfo("Last window closed"); });
     const int result = application.exec();

@@ -11,7 +11,8 @@ WallpaperItem {
     property bool ready: false
     readonly property var configured: [root.configuration.Preset, root.configuration.Month, root.configuration.Hour,
                                        root.configuration.Glints, root.configuration.SceneAxis,
-                                       root.configuration.Cursor]
+                                       root.configuration.Cursor, root.configuration.FrameRate,
+                                       root.configuration.Sparkles]
     function share() {
         XmbSettings.preset = root.configuration.Preset || "clock"
         XmbSettings.month = root.configuration.Month
@@ -19,6 +20,8 @@ WallpaperItem {
         XmbSettings.glints = root.configuration.Glints
         XmbSettings.sceneAxis = root.configuration.SceneAxis || "auto"
         XmbSettings.cursor = root.configuration.Cursor
+        XmbSettings.frameRate = root.configuration.FrameRate
+        XmbSettings.sparkles = root.configuration.Sparkles
     }
     onConfiguredChanged: if (ready) share()
     Component.onCompleted: {
@@ -34,5 +37,7 @@ WallpaperItem {
         glints: XmbSettings.glints
         sceneAxis: XmbSettings.sceneAxis
         cursor: XmbSettings.cursor
+        frameRate: XmbSettings.frameRate
+        sparkles: XmbSettings.sparkles / 100
     }
 }

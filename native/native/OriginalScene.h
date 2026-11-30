@@ -11,6 +11,8 @@ public:
     void setTime(unsigned month, double hour);
     // Firmware draws the glint pass (draw mask bit 1); off hides it.
     void setGlints(bool enabled) { glints_ = enabled; }
+    // Sparkle intensity (1 = original brightness, 0 = none, up to 2).
+    void setSparkles(float scale) { sparkles_ = scale; if (display_) display_->particleScale(scale); }
     // Part of the simulated canvas this display shows (top-left origin, 0-1): screens of a
     // multi-monitor desktop each show their slice of one wider scene.
     void setViewport(QRectF viewport) {
@@ -34,6 +36,7 @@ private:
     unsigned month_ = 0;
     double hour_ = 0;
     bool glints_ = true;
+    float sparkles_ = 1;
     std::array<QPointF,4> corners_{QPointF(0,0),QPointF(1,0),QPointF(1,1),QPointF(0,1)};
     double aspect_ = 1;
     std::unique_ptr<Renderer> display_;
@@ -56,6 +59,7 @@ public:
     void setPointer(std::optional<std::array<float,2>> pointer) { simulation_.setPointer(pointer); }
     // Month colour and time of day (the "clock" preset follows the hour).
     void setTime(unsigned month, double hour) { simulation_.setHour(hour); display_.setTime(month, hour); }
+    void setSparkles(float scale) { display_.setSparkles(scale); }
 private:
     OriginalSimulation simulation_;
     OriginalDisplay display_;

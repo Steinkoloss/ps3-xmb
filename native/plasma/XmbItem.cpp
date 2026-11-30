@@ -96,6 +96,7 @@ public:
         if (subscribers_.count(item)) subscribers_[item].pointer = pointer;
     }
     void setAxis(SceneAxis axis) { axis_ = axis; refresh(); }
+    void setFrameRate(int rate) { rate_ = rate; }
     void fail(const QString& message) {
         std::lock_guard lock(items_);
         for (const auto& [item, state] : subscribers_)
@@ -180,7 +181,7 @@ private:
                     ++channel_->frameId;
                 }
                 updateItems();
-                const auto period = std::chrono::nanoseconds(1'000'000'000 / 60);
+                const auto period = std::chrono::nanoseconds(1'000'000'000 / std::clamp(rate_.load(),10,60));
                 next = std::max(next + period,Clock::now() - period);
                 std::unique_lock lock(control_->mutex);
                 control_->wake.wait_until(lock,next,[&] { return stop_; });
@@ -209,6 +210,7 @@ private:
     SceneFrame scene_;
     std::atomic<SceneAxis> axis_{SceneAxis::Automatic};
     std::atomic<double> hour_{-1};
+    std::atomic<int> rate_{60};
 };
 
 namespace {
@@ -221,6 +223,7 @@ public:
         month_ = item->month();
         hour_ = item->hour();
         glints_ = item->glints();
+        sparkles_ = float(item->sparkles());
         area_ = item->desktopArea();
     }
     QOpenGLFramebufferObject* createFramebufferObject(const QSize& size) override {
@@ -284,6 +287,7 @@ private:
             if (frame) shown_ = 0;
         }
         display_->setGlints(glints_);
+        display_->setSparkles(sparkles_);
         if (frame && !frame->vertices.empty()) {
             // This screen's part of the scene the frame was simulated for.
             std::array<QPointF,4> corners{QPointF(0,0),QPointF(1,0),QPointF(1,1),QPointF(0,1)};
@@ -313,6 +317,7 @@ private:
     unsigned monthShown_ = 0;
     double hourShown_ = 0;
     bool failed_ = false, glints_ = true;
+    float sparkles_ = 1;
     QRectF area_;
     std::array<QPointF,4> corners_{};
 };
@@ -358,10 +363,19 @@ void XmbItem::setRunning(bool running) {
 }
 
 void XmbItem::setFrameRate(int rate) {
-    rate = std::clamp(rate, 1, 60);
+    rate = std::clamp(rate, 10, 60);
     if (rate == frameRate_) return;
     frameRate_ = rate;
+    if (simulator_) simulator_->setFrameRate(rate);
     emit frameRateChanged();
+}
+
+void XmbItem::setSparkles(double scale) {
+    scale = std::clamp(scale, 0.0, 2.0);
+    if (scale == sparkles_) return;
+    sparkles_ = scale;
+    emit sparklesChanged();
+    update();
 }
 
 void XmbItem::setSceneAxis(const QString& mode) {
@@ -488,6 +502,7 @@ void XmbItem::restart() {
     simulator_->subscribe(this,desktopArea(),running_);
     if (hour_ >= 0) simulator_->setHour(hour_);
     simulator_->setAxis(::sceneAxis(sceneAxis_));
+    simulator_->setFrameRate(frameRate_);
     update();
 }
 

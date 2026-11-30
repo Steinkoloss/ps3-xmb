@@ -54,6 +54,7 @@ jobs:
         run: |
           cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target ps3-xmb
+          g++ -std=c++17 -O2 -Wall -Wextra -static -I native/windows native/dev/desktop_state_check.cpp -ldwmapi -o build/desktop_state_check.exe
       - name: Deploy
         run: |
           mkdir -p dist/tools
@@ -88,6 +89,9 @@ jobs:
         env:
           GALLIUM_DRIVER: llvmpipe
         run: |
+          # Pause checks against the real desktop (covered screens, lock, power).
+          build\desktop_state_check.exe
+          if ($LASTEXITCODE) { throw "desktop state check failed" }
           # The first start as a user sees it: firmware from Sony, then the app behind the icons.
           $data = "$env:LOCALAPPDATA\ps3-xmb"
           test\python\python.exe test\tools\import_data.py --output $data

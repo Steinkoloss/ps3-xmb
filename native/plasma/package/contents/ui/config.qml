@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import PS3Xmb
 
@@ -13,6 +14,8 @@ Kirigami.FormLayout {
     property alias cfg_Cursor: cursor.checked
     property alias cfg_Hour: hour.value
     property alias cfg_Glints: glints.checked
+    property alias cfg_FrameRate: frameRate.value
+    property alias cfg_Sparkles: sparkles.value
     property alias formLayout: root
 
     // Show the settings every screen shares (XmbSettings), not this screen's stored copy.
@@ -24,6 +27,8 @@ Kirigami.FormLayout {
         cfg_Glints = XmbSettings.glints
         cfg_SceneAxis = XmbSettings.sceneAxis
         cfg_Cursor = XmbSettings.cursor
+        cfg_FrameRate = XmbSettings.frameRate
+        cfg_Sparkles = XmbSettings.sparkles
     }
 
     QQC2.ComboBox {
@@ -55,6 +60,26 @@ Kirigami.FormLayout {
         id: cursor
         Kirigami.FormData.label: "Cursor:"
         text: "Moves the sparkles (not on the real console)"
+    }
+    RowLayout {
+        Kirigami.FormData.label: "Frame rate:"
+        QQC2.Slider {
+            id: frameRate
+            from: 10; to: 60; stepSize: 1
+            snapMode: QQC2.Slider.SnapAlways
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 12
+        }
+        QQC2.Label { text: frameRate.value + " fps" }
+    }
+    RowLayout {
+        Kirigami.FormData.label: "Sparkles:"
+        QQC2.Slider {
+            id: sparkles
+            from: 0; to: 200; stepSize: 5
+            snapMode: QQC2.Slider.SnapAlways
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 12
+        }
+        QQC2.Label { text: sparkles.value ? sparkles.value + "%" : "off" }
     }
     QQC2.CheckBox {
         id: glints

@@ -99,7 +99,8 @@ int main(int argc, char** argv) {
                        {"scene-axis", "Multi-screen axis: auto (snap within 20 degrees), level or exact", "mode", "auto"},
                        {"pointer", "Development: sweep the cursor across the canvas in NDC during the run", "x0,y0,x1,y1,first"},
                        {"viewport", "Show only this part of the width x height canvas (live scene)", "x,y,w,h"},
-                       {"sequence", "Also save every Nth update as output-NNNNN.png (live scene)", "count", "0"}});
+                       {"sequence", "Also save every Nth update as output-NNNNN.png (live scene)", "count", "0"},
+                       {"sparkles", "Sparkle intensity, 0 to 2 (1 is the console's)", "scale", "1"}});
     parser.process(application);
     if (!parser.isSet("shaders") || (!parser.isSet("graph") && !parser.isSet("reference"))) parser.showHelp(2);
     ScenePaths paths{parser.value("reference"),parser.value("cpu"),parser.value("spline"),parser.value("preset"),
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
                 auto frames = parser.value("frames").toUInt(&valid);
                 if (!valid || frames > 36000) throw std::runtime_error("Invalid original frame count");
                 OriginalScene scene(parser.value("shaders"),paths.reference,paths.cpu,paths.spline,paths.preset,paths.month,paths.hour);
+                scene.setSparkles(parser.value("sparkles").toFloat());
                 const auto canvas = size;
                 QRect viewport(QPoint(),canvas);
                 if (parser.isSet("viewport")) {

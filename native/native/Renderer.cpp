@@ -228,7 +228,7 @@ void Renderer::particles(const std::vector<float>& records) {
 
 void Renderer::drawParticles(unsigned bit) {
     for (GLuint i = 0; i < 16; ++i) glDisableVertexAttribArray(i);
-    if (!particleCount_ || !(particleMask_ & bit)) return;
+    if (!particleCount_ || !(particleMask_ & bit) || particleScale_ <= 0) return;
     // RSX frequency dividers: corners per vertex, particle records per quad.
     glBindBuffer(GL_ARRAY_BUFFER, particleCorners_);
     glEnableVertexAttribArray(8);
@@ -364,7 +364,11 @@ void Renderer::renderGraph(GLuint destination, QSize size) {
             glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
         }
         if (spec.value("blend").toString() == "add") {
-            glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE,GL_ONE);
+            glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+            if (geometry == "particles" && particleScale_ != 1) {
+                glBlendColor(particleScale_,particleScale_,particleScale_,particleScale_);
+                glBlendFunc(GL_CONSTANT_COLOR,GL_ONE);
+            } else glBlendFunc(GL_ONE,GL_ONE);
         } else if (spec.contains("blend")) error("Unadapted original blend mode");
         pass.program->bind();
         const auto bindings = spec.value("textures").toObject();

@@ -21,6 +21,14 @@
       <label>The cursor moves the sparkles and, slightly, the weave (not on the real console)</label>
       <default>true</default>
     </entry>
+    <entry name="FrameRate" type="Int">
+      <label>Frames per second, 10-60 (the motion stays real-time)</label>
+      <default>60</default>
+    </entry>
+    <entry name="Sparkles" type="Int">
+      <label>Sparkle intensity in percent, 0-200 (100 is the console's)</label>
+      <default>100</default>
+    </entry>
     <entry name="SceneAxis" type="String">
       <label>Across several screens: auto (level or upright when close), level, or exact (follow the line between screen centres)</label>
       <default>auto</default>
