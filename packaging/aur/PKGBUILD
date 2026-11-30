@@ -1,6 +1,6 @@
 # Maintainer: Steinkoloss <113576483+Steinkoloss@users.noreply.github.com>
 pkgname=ps3-xmb
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="PS3 XMB wave background as a KDE Plasma 6 wallpaper (data taken from Sony's free PS3 firmware)"
 arch=(x86_64)
@@ -10,7 +10,7 @@ depends=(qt6-base qt6-declarative plasma-workspace python openssl)
 makedepends=(cmake ninja)
 install=ps3-xmb.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('99bd5836e794a5849744724629ad0566c9b5ccbc84be4cb6d272d943c95b2adf')
+sha256sums=('4881be9e5e02807ba0ee3477bae3956ac77c99ca382e75efe49664236b5750d5')
 
 build() {
     cmake -S "$pkgname-$pkgver/native" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
