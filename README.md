@@ -49,6 +49,18 @@ takes the renderer's shaders, parameters and textures out of it into `~/.local/s
 screen to it. Already have `PS3UPDAT.PUP` (4.93)? `sh ps3-xmb-installer.run PS3UPDAT.PUP` uses
 it instead. Set `PS3_XMB_KEEP_WALLPAPER=1` to install without switching.
 
+On Arch Linux you can install it as a package instead (use one or the other, not both). Download
+`ps3-xmb-*-x86_64.pkg.tar.zst` from the [latest release](https://github.com/Steinkoloss/ps3-xmb/releases/latest),
+then:
+
+```bash
+sudo pacman -U ps3-xmb-*-x86_64.pkg.tar.zst
+ps3-xmb-import
+```
+
+`ps3-xmb-import` does the download from Sony described above. Then pick **PS3 XMB Waves** in
+Desktop and Wallpaper; restart Plasma if it isn't listed.
+
 None of Sony's files are part of this project.
 
 ### From source
