@@ -30,6 +30,9 @@ console), a fixed Month colour or Time of day, Start with Windows and Quit. Hove
 icon shows why it is paused. It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012
 on).
 
+It runs on its own and can't be added to Wallpaper Engine, which stopped running programs as
+wallpapers in version 2.9 (December 2026).
+
 ### Linux (KDE Plasma 6)
 
 Download `ps3-xmb-installer.run` from the [latest release](https://github.com/Steinkoloss/ps3-xmb/releases/latest)
