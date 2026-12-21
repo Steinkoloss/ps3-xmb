@@ -6,7 +6,7 @@ pkgdesc="PS3 XMB wave background as a KDE Plasma 6 wallpaper (data taken from So
 arch=(x86_64)
 url=https://github.com/Steinkoloss/ps3-xmb
 license=(GPL-2.0-or-later)
-depends=(qt6-base qt6-declarative plasma-workspace python openssl)
+depends=(qt6-base qt6-declarative plasma-workspace libplasma kirigami python openssl)
 makedepends=(cmake ninja)
 install=ps3-xmb.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
@@ -21,6 +21,7 @@ package() {
     local src="$pkgname-$pkgver"
     install -d "$pkgdir/usr/lib/qt6/qml/PS3Xmb" "$pkgdir/usr/share/plasma/wallpapers" "$pkgdir/usr/share/ps3-xmb/tools"
     cp -r build/qml/PS3Xmb/. "$pkgdir/usr/lib/qt6/qml/PS3Xmb/"
+    rm "$pkgdir"/usr/lib/qt6/qml/PS3Xmb/*.qrc  # build-time only, holds the build path
     cp -r "$src/native/plasma/package" "$pkgdir/usr/share/plasma/wallpapers/org.ps3xmb.waves"
     for file in import_data.py import_firmware.py renderer_image.py translate_shaders.py sce.py qrc.py cg.py \
             glsl_common.py glsl_fragment.py glsl_vertex.py firmware_inputs.json; do
