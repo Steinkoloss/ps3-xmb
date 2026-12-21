@@ -56,7 +56,7 @@ public:
     void setGlints(bool enabled);
     QString sceneAxis() const { return sceneAxis_; }
     bool cursor() const { return cursor_; }
-    void setCursor(bool enabled) { if (enabled == cursor_) return; cursor_ = enabled; emit cursorChanged(); }
+    void setCursor(bool enabled);
     void setSceneAxis(const QString& mode);
     void setFrameRate(int rate);
     double sparkles() const { return sparkles_; }
@@ -84,6 +84,7 @@ private:
     void restart();
     void areaChanged();
     void samplePointer();
+    void trackPointer();
     QTimer pointerTimer_;
     mutable std::mutex areaMutex_;
     QRectF area_;

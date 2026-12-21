@@ -12,7 +12,7 @@ WallpaperItem {
     readonly property var configured: [root.configuration.Preset, root.configuration.Month, root.configuration.Hour,
                                        root.configuration.Glints, root.configuration.SceneAxis,
                                        root.configuration.Cursor, root.configuration.FrameRate,
-                                       root.configuration.Sparkles]
+                                       root.configuration.Sparkles, root.configuration.PauseCovered]
     function share() {
         XmbSettings.preset = root.configuration.Preset || "clock"
         XmbSettings.month = root.configuration.Month
@@ -22,12 +22,16 @@ WallpaperItem {
         XmbSettings.cursor = root.configuration.Cursor
         XmbSettings.frameRate = root.configuration.FrameRate
         XmbSettings.sparkles = root.configuration.Sparkles
+        XmbSettings.pauseCovered = root.configuration.PauseCovered
     }
     onConfiguredChanged: if (ready) share()
     Component.onCompleted: {
         if (!XmbSettings.stored) share()
         ready = true
     }
+
+    // A covered screen keeps its last frame; the simulation stops when every screen is covered.
+    Loader { id: cover; anchors.fill: parent; active: XmbSettings.pauseCovered; source: "Covered.qml" }
 
     XmbBackground {
         anchors.fill: parent
@@ -39,5 +43,6 @@ WallpaperItem {
         cursor: XmbSettings.cursor
         frameRate: XmbSettings.frameRate
         sparkles: XmbSettings.sparkles / 100
+        running: !(cover.item && cover.item.covered)
     }
 }

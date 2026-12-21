@@ -6,8 +6,10 @@ Linux. It changes colour with the month and with the time of day, exactly like t
 
 This is not a video loop or a remake: the PS3's own renderer (firmware 4.93) is reimplemented
 in native code and runs the original shaders, parameters and wave simulation, taken from Sony's
-free PS3 system software when you install. Nothing is redrawn by hand. It is light on the CPU:
-about a quarter of one core for two screens (1440p + 1080p) at 60 fps on a Ryzen 7 5700X3D.
+free PS3 system software when you install. Nothing is redrawn by hand: replaying a frame captured
+from the real XMB gives the same picture (99.9% of colour values within 2/255). It is light on the CPU: about a tenth
+of one core for a 1080p screen at 60 fps on a Ryzen 7 5700X3D, and next to nothing while a
+maximized or fullscreen window covers it.
 
 **[Download the latest release](https://github.com/Steinkoloss/ps3-xmb/releases/latest)**
 
@@ -61,7 +63,8 @@ unknown), and screens that touch in the display settings touch in the scene, ali
 nearer edge. The scene's axis runs along the line through the screen centres, snapped to
 exactly horizontal or vertical within 20° (setting "Across screens": Automatic, Always level,
 Exact angle). It follows layout changes live. Settings are shared by all screens
-(`~/.config/ps3-xmb.conf`), including Frame rate (10-60 fps) and Sparkles (off to 200%).
+(`~/.config/ps3-xmb.conf`), including Frame rate (10-60 fps), Sparkles (off to 200%) and Pause
+(a screen covered by a maximized or fullscreen window stops drawing; on by default).
 
 ## Development
 

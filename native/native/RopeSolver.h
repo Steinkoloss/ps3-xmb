@@ -14,7 +14,8 @@ public:
     using Vector = std::array<float, 4>;
     using Matrix = std::array<float, 16>;
     struct Texture { unsigned width, height; std::vector<uint8_t> rgba; };
-    struct ExposureTables { std::array<std::vector<float>, 2> rgba; Texture noise; };
+    // The tone and glare tables change with the inputs only; frames share them.
+    struct ExposureTables { std::shared_ptr<const std::array<std::vector<float>, 2>> rgba; Texture noise; };
     struct GlareWeights { std::array<Vector,8> taps{}; std::array<float,6> levels{}; };
     RopeSolver(const std::string& rendererImage, const std::string& mathImage);
     ~RopeSolver();

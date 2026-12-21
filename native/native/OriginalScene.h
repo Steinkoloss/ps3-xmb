@@ -6,9 +6,9 @@
 class OriginalDisplay {
 public:
     OriginalDisplay(const QString& shaders, const QString& reference, const QString& preset,
-                    OriginalSimulation::Constants constants, unsigned month, double hour);
-    // Month 1-12; hour 0-24, or negative for the preset's fixed hour.
-    void setTime(unsigned month, double hour);
+                    OriginalSimulation::Constants constants, double month, double hour);
+    // Month 1-12, its fraction blending into the next month (LocalClock.h); hour 0-24, or negative for the preset's fixed hour.
+    void setTime(double month, double hour);
     // Firmware draws the glint pass (draw mask bit 1); off hides it.
     void setGlints(bool enabled) { glints_ = enabled; }
     // Sparkle intensity (1 = original brightness, 0 = none, up to 2).
@@ -33,20 +33,27 @@ private:
     QString shaders_, reference_, preset_;
     OriginalSimulation::Constants constants_;
     std::map<QString,float> line_, background_, hdr_;
-    unsigned month_ = 0;
+    double month_ = 0;
     double hour_ = 0;
     bool glints_ = true;
     float sparkles_ = 1;
     std::array<QPointF,4> corners_{QPointF(0,0),QPointF(1,0),QPointF(1,1),QPointF(0,1)};
     double aspect_ = 1;
     std::unique_ptr<Renderer> display_;
+    // Per-frame parameters, resolved by build().
+    struct Vector { Renderer::Parameter parameter; std::string name; int count; bool fragment; };
+    struct ParticleParameters { Renderer::Parameter projection, view, lightPack; std::array<Renderer::Parameter,4> lightRows; std::vector<Vector> vectors; };
+    std::array<Renderer::Parameter,4> colours_;
+    Renderer::Parameter texel_;
+    std::array<ParticleParameters,2> particles_;
+    decltype(OriginalSimulation::Frame::exposure) exposure_;   // tables the textures hold
 };
 
 // Simulation and display sharing one context and thread (preview and captures).
 class OriginalScene {
 public:
     OriginalScene(const QString& shaders, const QString& reference, const QString& cpu,
-                  const QString& spline, const QString& preset, unsigned month = 7, double hour = -1);
+                  const QString& spline, const QString& preset, double month = 7, double hour = -1);
     void advance(double seconds, QSize size);
     // Simulate for the whole canvas, display only the viewport (pixels within the canvas).
     void advance(double seconds, QSize canvas, QRect viewport);
@@ -55,12 +62,19 @@ public:
     void advance(double seconds, QSize canvas, const std::array<QPointF,4>& corners, QSize screen);
     void render(GLuint target, QSize size) { display_.render(target,size); }
     QImage capture(QSize size) { return display_.capture(size); }
-    const std::vector<float>& mesh() const { return frame_.vertices; }
+    std::vector<float> mesh() const;   // 9 floats per vertex, for checkpoints
     void setPointer(std::optional<std::array<float,2>> pointer) { simulation_.setPointer(pointer); }
     // Month colour and time of day (the "clock" preset follows the hour).
-    void setTime(unsigned month, double hour) { simulation_.setHour(hour); display_.setTime(month, hour); }
+    void setTime(double month, double hour) { simulation_.setHour(hour); display_.setTime(month, hour); }
     void setSparkles(float scale) { display_.setSparkles(scale); }
+    // Development: show a captured console frame's sheet, particles and dither noise (32x32 RGBA)
+    // instead of the simulated ones.
+    void replay(const std::vector<float>& mesh, std::vector<float> particles, std::vector<uint8_t> noise);
 private:
+    void simulate(double seconds, QSize canvas);
+    std::shared_ptr<const SurfaceEvaluator::Mesh> replayMesh_;
+    std::vector<float> replayParticles_;
+    std::vector<uint8_t> replayNoise_;
     OriginalSimulation simulation_;
     OriginalDisplay display_;
     OriginalSimulation::Frame frame_;

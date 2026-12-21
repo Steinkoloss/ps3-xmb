@@ -72,7 +72,7 @@ class PipelineTests(unittest.TestCase):
                 "fragment":"lines/lib/moyou/background.fpo","uniforms":uniforms,
                 "textures":{"0":{"file":"grey.png"}}},
                 {"name":"display","vertex":"lines/lib/moyou/background.vpo",
-                "fragment":"lines/lib/glutils/ToneApplyDisplay.fpo","over":"source","blend":"add",
+                "fragment":"lines/lib/glutils/ToneApplyDisplay.fpo","over":"source","blend":"add","format":"rgba16f",
                 "uniforms":{**uniforms,"_GlareWeight":[0]},
                 "textures":{"1":{"pass":"source"},"13":{"file":"noise.png","repeat":True}}}]
             path = root / "noise.json"
@@ -91,7 +91,7 @@ class PipelineTests(unittest.TestCase):
                 "--cpu",str(Path(os.environ["MOYOU_CPU_CORE"]).resolve()),
                 "--spline",str(Path(os.environ["MOYOU_NATIVE_BASELINE"]).resolve() / "spline/original-ls.bin"),
                 "--preset","night","--frames","2"],"native.png",320,180)
-            red,green,blue,_ = image.getpixel((160,10))
+            red,green,blue,_ = image.getpixel((160,170))   # the gradient rises from the bottom
             self.assertGreater(green,red * 2)
             self.assertGreater(blue,red * 2)
             self.assertGreater(max(green,blue),5)

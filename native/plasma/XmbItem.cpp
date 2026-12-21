@@ -133,7 +133,8 @@ private:
     }
     void updateItems() {
         std::lock_guard lock(items_);
-        for (const auto& [item, state] : subscribers_) QMetaObject::invokeMethod(item,"update",Qt::QueuedConnection);
+        for (const auto& [item, state] : subscribers_)   // a paused screen keeps its last frame
+            if (state.running) QMetaObject::invokeMethod(item,&QQuickItem::update,Qt::QueuedConnection);
     }
     void run(const QString& cpu, const QString& spline) {
         try {
@@ -263,7 +264,7 @@ public:
     }
 private:
     bool draw(QSize size) {
-        const unsigned month = month_ > 0 ? unsigned(month_) : LocalClock::month();
+        const double month = month_ > 0 ? month_ : LocalClock::month();
         const double hour = hour_ >= 0 ? hour_ : LocalClock::hour();
         std::shared_ptr<const OriginalSimulation::Frame> frame;
         SceneFrame scene;
@@ -288,7 +289,7 @@ private:
         }
         display_->setGlints(glints_);
         display_->setSparkles(sparkles_);
-        if (frame && !frame->vertices.empty()) {
+        if (frame && frame->sheet) {
             // This screen's part of the scene the frame was simulated for.
             std::array<QPointF,4> corners{QPointF(0,0),QPointF(1,0),QPointF(1,1),QPointF(0,1)};
             double aspect = double(size.width()) / size.height();
@@ -314,7 +315,7 @@ private:
     uint64_t shown_ = 0;
     int month_ = 0;
     double hour_ = -1;
-    unsigned monthShown_ = 0;
+    double monthShown_ = 0;
     double hourShown_ = 0;
     bool failed_ = false, glints_ = true;
     float sparkles_ = 1;
@@ -327,7 +328,7 @@ XmbItem::XmbItem(QQuickItem* parent) : QQuickFramebufferObject(parent) {
     // The cursor pushes the scene: sample it every frame while it is over this screen.
     pointerTimer_.setInterval(16);
     connect(&pointerTimer_,&QTimer::timeout,this,[this] { samplePointer(); });
-    pointerTimer_.start();
+    trackPointer();
     // The scene graph shows this framebuffer's first row at the top; the original passes render
     // with OpenGL's bottom-up rows (as the preview's captures read them), so mirror it.
     setMirrorVertically(true);
@@ -359,7 +360,21 @@ void XmbItem::setRunning(bool running) {
     if (running == running_) return;
     running_ = running;
     if (simulator_) simulator_->setRunning(this, running);
+    trackPointer();
     emit runningChanged();
+}
+
+void XmbItem::setCursor(bool enabled) {
+    if (enabled == cursor_) return;
+    cursor_ = enabled;
+    trackPointer();
+    emit cursorChanged();
+}
+
+void XmbItem::trackPointer() {
+    if (cursor_ && running_) { pointerTimer_.start(); return; }
+    pointerTimer_.stop();
+    if (simulator_) simulator_->setPointer(this,std::nullopt);
 }
 
 void XmbItem::setFrameRate(int rate) {
@@ -426,7 +441,6 @@ void XmbItem::samplePointer() {
     if (!simulator_ || !window()) return;
     const QPointF local = mapFromGlobal(QCursor::pos(window()->screen()));
     std::optional<QPointF> pointer;
-    if (!cursor_) { simulator_->setPointer(this,pointer); return; }
     const auto area = desktopArea();
     if (!area.isEmpty() && QRectF(QPointF(),size()).contains(local) && width() > 0)
         pointer = area.topLeft() + QPointF(local.x() / width() * area.width(),local.y() / height() * area.height());

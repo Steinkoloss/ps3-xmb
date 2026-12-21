@@ -1,5 +1,7 @@
-// Checks physicalLayout (DesktopLayout.h); exits non-zero on failure.
+// Checks physicalLayout (DesktopLayout.h) and the calendar position (LocalClock.h); exits
+// non-zero on failure.
 #include "DesktopLayout.h"
+#include "LocalClock.h"
 #include <cstdio>
 
 static int failures = 0;
@@ -92,6 +94,13 @@ int main() {
         const QRectF screen(10, 20, 527, 296);
         const auto c = sceneFrame({screen}).corners(screen);
         expect(near(c[0].x(), 0) && near(c[0].y(), 0) && near(c[2].x(), 1) && near(c[2].y(), 1), "single screen fills the canvas");
+    }
+    // The background's month blend: the firmware's (month - 1) + (day - 1) / days, one-based.
+    {
+        expect(LocalClock::month(QDate(2026, 1, 1)) == 1.0, "a month's first day is its pure colour");
+        expect(LocalClock::month(QDate(2026, 12, 31)) == 1.0 + double(11.0f + 30.0f / 31.0f), "December blends towards January");
+        expect(LocalClock::month(QDate(2028, 2, 29)) == LocalClock::month(QDate(2028, 2, 28)), "29 February counts as the 28th");
+        expect(LocalClock::month(QDate(2026, 12, 31)) < 13, "the year's last day stays in December");
     }
     if (!failures) std::printf("desktop layout ok\n");
     return failures ? 1 : 0;

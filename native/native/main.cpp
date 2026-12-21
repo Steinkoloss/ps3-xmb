@@ -7,17 +7,23 @@
 #include <QCommandLineParser>
 #include <QGuiApplication>
 #include <QOffscreenSurface>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLFunctions_4_3_Core>
 #include <QOpenGLContext>
 #include <QOpenGLWindow>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
 #include <QtEndian>
+#include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <ctime>
+#include <cstring>
 
-struct ScenePaths { QString reference, cpu, spline, preset; unsigned month; double hour; };
+struct ScenePaths { QString reference, cpu, spline, preset; double month, hour; };
 
 class Preview final : public QOpenGLWindow {
 public:
@@ -89,7 +95,7 @@ int main(int argc, char** argv) {
                        {"cpu", "Private original CPU translation directory", "directory"},
                        {"spline", "Verified original spline local store", "file"},
                        {"preset", "Original time-of-day preset", "name", "night"},
-                       {"month", "Original month colour, 1 through 12", "number", "7"},
+                       {"month", "Original month colour, 1 through 12; the fraction blends into the next month", "number", "7"},
                        {"hour", "Original background clock hour, or -1 for the selected preset", "hour", "-1"},
                        {"frames", "Number of original 60 Hz updates before a capture", "count", "121"},
                        {"mesh-checkpoint", "Save the live 128 x 128 clip-space surface for comparison", "file"},
@@ -100,11 +106,13 @@ int main(int argc, char** argv) {
                        {"pointer", "Development: sweep the cursor across the canvas in NDC during the run", "x0,y0,x1,y1,first"},
                        {"viewport", "Show only this part of the width x height canvas (live scene)", "x,y,w,h"},
                        {"sequence", "Also save every Nth update as output-NNNNN.png (live scene)", "count", "0"},
+                       {"replay", "Development: mesh.f32, particles.bin and noise.bin of a captured console frame to show", "directory"},
+                       {"benchmark", "Development: simulate and draw this many frames, print CPU and GPU time per frame", "count"},
                        {"sparkles", "Sparkle intensity, 0 to 2 (1 is the console's)", "scale", "1"}});
     parser.process(application);
     if (!parser.isSet("shaders") || (!parser.isSet("graph") && !parser.isSet("reference"))) parser.showHelp(2);
     ScenePaths paths{parser.value("reference"),parser.value("cpu"),parser.value("spline"),parser.value("preset"),
-        parser.value("month").toUInt(),parser.value("hour").toDouble()};
+        parser.value("month").toDouble(),parser.value("hour").toDouble()};
     if (parser.isSet("output")) {
         try {
             QSize size(parser.value("width").toInt(), parser.value("height").toInt());
@@ -125,6 +133,16 @@ int main(int argc, char** argv) {
                 if (!valid || frames > 36000) throw std::runtime_error("Invalid original frame count");
                 OriginalScene scene(parser.value("shaders"),paths.reference,paths.cpu,paths.spline,paths.preset,paths.month,paths.hour);
                 scene.setSparkles(parser.value("sparkles").toFloat());
+                if (parser.isSet("replay")) {
+                    const auto load = [&](const char* name) {
+                        const auto bytes = readBytes(QDir(parser.value("replay")).filePath(name));
+                        std::vector<float> values(size_t(bytes.size()) / 4);
+                        std::memcpy(values.data(),bytes.constData(),values.size() * 4);
+                        return values;
+                    };
+                    const auto noise = readBytes(QDir(parser.value("replay")).filePath("noise.bin"));
+                    scene.replay(load("mesh.f32"),load("particles.bin"),std::vector<uint8_t>(noise.begin(),noise.end()));
+                }
                 const auto canvas = size;
                 QRect viewport(QPoint(),canvas);
                 if (parser.isSet("viewport")) {
@@ -155,6 +173,31 @@ int main(int argc, char** argv) {
                     if (corners) scene.advance(seconds,sceneCanvas,*corners,size);
                     else scene.advance(seconds,canvas,viewport);
                 };
+                if (parser.isSet("benchmark")) {
+                    QOpenGLFunctions_4_3_Core gl;
+                    if (!gl.initializeOpenGLFunctions()) throw std::runtime_error("OpenGL 4.3 is required");
+                    QOpenGLFramebufferObject target(size,QOpenGLFramebufferObject::NoAttachment,GL_TEXTURE_2D,GL_RGBA8);
+                    const unsigned count = std::max(1u,parser.value("benchmark").toUInt()), warm = 120;
+                    std::vector<GLuint> queries(count);
+                    gl.glGenQueries(GLsizei(count),queries.data());
+                    std::clock_t start = 0;
+                    for (unsigned i = 0; i < warm + count; ++i) {
+                        if (i == warm) { gl.glFinish(); start = std::clock(); }
+                        step(1.0/60);
+                        if (i >= warm) gl.glBeginQuery(GL_TIME_ELAPSED,queries[i - warm]);
+                        scene.render(target.handle(),size);
+                        if (i >= warm) gl.glEndQuery(GL_TIME_ELAPSED);
+                        gl.glFlush();
+                    }
+                    gl.glFinish();
+                    const double cpu = double(std::clock() - start) / CLOCKS_PER_SEC * 1000 / count;
+                    std::vector<double> gpu;
+                    for (const auto query : queries) { GLuint64 ns = 0; gl.glGetQueryObjectui64v(query,GL_QUERY_RESULT,&ns); gpu.push_back(double(ns) / 1e6); }
+                    gl.glDeleteQueries(GLsizei(count),queries.data());
+                    std::sort(gpu.begin(),gpu.end());
+                    std::printf("%dx%d: CPU %.3f ms, GPU %.3f ms per frame (median)\n",size.width(),size.height(),cpu,gpu[count / 2]);
+                    return 0;
+                }
                 std::optional<std::array<float,5>> sweep;
                 if (parser.isSet("pointer")) {
                     const auto f = parser.value("pointer").split(',');

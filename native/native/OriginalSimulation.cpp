@@ -5,7 +5,6 @@
 #include <QMatrix4x4>
 #include <algorithm>
 #include <cmath>
-#include <future>
 #include <cstdio>
 #include <stdexcept>
 
@@ -149,10 +148,6 @@ void OriginalSimulation::collectDeformation() {
     deformationPending_ = false;
 }
 
-OriginalSimulation::~OriginalSimulation() {
-    if (particleJob_.valid()) particleJob_.wait();
-}
-
 OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     // Cursor motion since the last step; a jump (cursor left and re-entered) is not a push.
     std::array<float,4> push{};   // x, y, dx, dy in NDC
@@ -187,53 +182,36 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     auto matrix = rope_->multiply(p,model_);
     lastRibbon_ = matrix; haveRibbon_ = true;
     auto clip = surface_->project(rope_->positions(),matrix);
-    auto evaluated = surface_->subdivide(clip);
     Frame frame;
-    auto& vertices = frame.vertices;
-    vertices.resize(128 * 128 * 9);
-    for (unsigned y = 0; y < 128; ++y) for (unsigned x = 0; x < 128; ++x) {
-        auto index = y * 128 + x;
-        for (unsigned c = 0; c < 7; ++c) vertices[index * 9 + c] = evaluated[index][c];
-        const auto u = float(x) / 127.0f, v = float(y) / 127.0f;
-        vertices[index * 9 + 7] = v;
-        vertices[index * 9 + 8] = std::min(1.0f,(0.5f-std::abs(0.5f-u))*10.0f) *
-            std::min(1.0f,(0.5f-std::abs(0.5f-v))*10.0f);
-    }
+    frame.sheet = std::make_shared<const SurfaceEvaluator::Mesh>(surface_->subdivide(clip));
     // Particles emit from the world-space ribbon: inverse camera projection of the clip-space mesh.
     RopeSolver::Matrix columns;
     std::copy_n(projection.inverted().constData(),16,columns.begin());
-    // Particles run beside the next rope/surface update; a frame carries the particles
-    // of the previous update (the firmware double-buffers particle vertices too).
-    Particles previous;
-    if (particleJob_.valid()) previous = particleJob_.get();
-    // Re-blend between particle jobs (they share the particle system); a minute of clock
-    // time moves the eased weight by under 1%.
+    frame.particles = std::move(nextParticles_.vertices);
+    frame.particleUniforms = std::move(nextParticles_.uniforms);
+    // A minute of clock time moves the eased weight by under 1%.
     if (preset_ == "clock" && pendingHour_ >= 0 && std::abs(pendingHour_ - menuHour_) >= 1.0 / 60) applyMenus(pendingHour_);
     RopeSolver::Matrix particleClip;
     std::copy_n(projection.constData(),16,particleClip.begin());
-    particleJob_ = std::async(std::launch::async,[this,grid = std::move(evaluated),columns,seconds,aspect,pushing,push,particleClip] {
-        rope_->particleFrame(particles_,particleLayer_,grid,128,128,columns,aspect,float(seconds));
-        if (pushing) rope_->nudgeParticles(particles_,particleClip,push[0],push[1],push[2],push[3],aspect,0.18f,0.6f);
-        // Development: MOYOU_PARTICLE_DUMP=<path> writes the system and layer for comparison
-        // with a running console/emulator (overwritten every frame).
-        if (const char* dump = std::getenv("MOYOU_PARTICLE_DUMP")) {
-            QFile file(dump);
-            if (file.open(QIODevice::WriteOnly)) {
-                const auto put = [&](uint32_t address, uint32_t size) {
-                    const auto bytes = rope_->guestBytes(address,size);
-                    file.write(reinterpret_cast<const char*>(&address),4);
-                    file.write(reinterpret_cast<const char*>(&size),4);
-                    file.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
-                };
-                put(particles_,0x1800);
-                put(particleLayer_,0x200);
-                put(rope_->guestWord(particles_ + 0x60),0x30 * 0x800);
-            }
+    rope_->particleFrame(particles_,particleLayer_,*frame.sheet,128,128,columns,aspect,float(seconds));
+    if (pushing) rope_->nudgeParticles(particles_,particleClip,push[0],push[1],push[2],push[3],aspect,0.18f,0.6f);
+    // Development: MOYOU_PARTICLE_DUMP=<path> writes the system and layer for comparison
+    // with a running console/emulator (overwritten every frame).
+    if (const char* dump = std::getenv("MOYOU_PARTICLE_DUMP")) {
+        QFile file(dump);
+        if (file.open(QIODevice::WriteOnly)) {
+            const auto put = [&](uint32_t address, uint32_t size) {
+                const auto bytes = rope_->guestBytes(address,size);
+                file.write(reinterpret_cast<const char*>(&address),4);
+                file.write(reinterpret_cast<const char*>(&size),4);
+                file.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            };
+            put(particles_,0x1800);
+            put(particleLayer_,0x200);
+            put(rope_->guestWord(particles_ + 0x60),0x30 * 0x800);
         }
-        return Particles{rope_->particleVertices(particles_),rope_->particleUniforms(particles_)};
-    });
-    frame.particles = std::move(previous.vertices);
-    frame.particleUniforms = std::move(previous.uniforms);
+    }
+    nextParticles_ = {rope_->particleVertices(particles_),rope_->particleUniforms(particles_)};
     std::copy_n(projection.constData(),16,frame.projection.begin());
     frame.view = view;
     frame.menus = menus_;

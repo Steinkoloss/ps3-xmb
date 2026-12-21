@@ -7,11 +7,11 @@
 // It needs OpenGL 4.3 from the graphics driver and says so when the driver has less.
 #include "OriginalScene.h"
 #include "DesktopState.h"
+#include "LocalClock.h"
 #include <QActionGroup>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCursor>
-#include <QDate>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -212,7 +212,7 @@ private:
         try {
             const QDir data(data_);
             scene_ = std::make_unique<OriginalScene>(data.filePath("shaders"), data.filePath("reference"),
-                data.filePath("cpu"), QString(), "clock", month_ > 0 ? unsigned(month_) : unsigned(QDate::currentDate().month()),
+                data.filePath("cpu"), QString(), "clock", month_ > 0 ? month_ : LocalClock::month(),
                 hour_ >= 0 ? hour_ : hourNow());
             scene_->setSparkles(sparkles_);
             clock_.start();
@@ -226,7 +226,7 @@ private:
         if (!scene_) return;
         try {
             if (!minutes_.isValid() || minutes_.elapsed() >= 60000) {   // follow the clock and month
-                scene_->setTime(month_ > 0 ? unsigned(month_) : unsigned(QDate::currentDate().month()), hour_ >= 0 ? hour_ : hourNow());
+                scene_->setTime(month_ > 0 ? month_ : LocalClock::month(), hour_ >= 0 ? hour_ : hourNow());
                 minutes_.start();
             }
             const QPoint cursor = mapFromGlobal(QCursor::pos());

@@ -1,7 +1,7 @@
 # Particles port — working notes
 
-Status: simulated and drawn with the original programs. Not yet a visual match: too many
-large out-of-focus (bokeh) particles compared with the console capture.
+Status: simulated and drawn with the original programs; every constant of the particle passes
+matches captured console frames, and so does the picture (dev/compare_console.py).
 
 Drawing (0x02060660 → 0x0205c254, lifted): the original draw setup runs against unbound
 uniform objects and their values are read back (vertex object offsets: MVP 0x30,
@@ -26,10 +26,6 @@ Modelview V; the emission grid inv(P·V) maps the clip-space mesh to world M·no
 Particle camera distances: 7.3-14.4, 82% in focus, 17% beyond the far focus (faded by
 far darkness). qgl 0xc2c9c741 is
 Matrix4::lookAt on the camera vectors.
-
-Open: the console shows more depth variety (soft out-of-focus dots, a denser trail
-cluster); ours stay close to the ribbon's depth with little near/far bokeh. With the view, particles fall in the _Focus band and the quads pass
-matches the console capture.
 
 Layer: the original ParticlesLayer constructor (0x020322b8, camera handle) builds the
 layer, and each frame follows 0x02031f44: live block copy, SPE deltas × clamped layer
@@ -87,7 +83,24 @@ RPCS3 as a child, serves /proc/<pid>/mem reads; guest base 0x300000000, plugin r
   3w²-2w³): 01-05 night→yoake, 05-07 yoake, 07-11 yoake→day, 11-13 day, 13-17 day→higure,
   17-19 higure, 19-23 higure→night. Preset "clock" implements it.
 
-Open: background month blend. 0x02010900 computes (month-1)+(day-1)/days[month] (Feb 29
-special, days table 0x02091cb0) and passes it /12 with the day fraction to 0x020449b4
-(background+0x3b0); 0x0203cee4/0x0203cc40 turn that into DayTime/NightTime/MonthTime. We pass
-_MonthTime 0, so late in a month the colour is far off (Oct 31 console ≈ our November).
+## Console frames, pass by pass (2026-12-21)
+
+RenderDoc captures of the XMB in RPCS3 (21 Dec 21:30, 15 Jun 11:00) replayed through the native
+renderer: console sheet, particles and dither noise, native constants, textures and blending.
+Finished picture: mean difference 0.03 and 0.08 of an 8-bit step, 99.9% within 2. Found and fixed:
+
+- Month blend: (month-1) + (day-1)/days (0x02010900; 29 Feb counts as the 28th) goes to
+  0x02052ad8, which binds the textures of the whole month and the next and sets
+  _MonthTime = fraction * 30.
+- Texture v = 0 is at the bottom of the screen for the background pass and the composition; both
+  the gradient and the vertical colour ramp were upside down. Window positions (WPOS) count from
+  the bottom too, and _ScreenOffset is (0.25, 0.25).
+- The sheet draws with ONE/ONE blending into a two-channel 8-bit target: folds add up.
+- Background target 64x32. Bloom: composition -> 128 x height/2 -> 128x64 with 16x anisotropic
+  filtering (an exact area average here, drivers' filters vary), six levels 128x64 ... 4x2.
+- Glare and particles blend into the 8-bit framebuffer: a dither value above the glare clamps to 0.
+- Samplers: iridescence mirrors, the Fresnel table repeats in u.
+
+RPCS3 shows bloom levels 2-5 one to four frames late (it copies the mip atlas before drawing it);
+the native chain uses the current frame. _Alpha fades the background in after boot and on changes;
+the native renderer draws the settled state.

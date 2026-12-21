@@ -2,7 +2,6 @@
 #include "Renderer.h"
 #include "RopeSolver.h"
 #include "SurfaceEvaluator.h"
-#include <future>
 #include <optional>
 #include <map>
 
@@ -18,7 +17,8 @@ std::map<QString,float> originalMenu(const QString& reference, const QString& pr
 // thread that constructs and steps it needs its own current context.
 class OriginalSimulation {
 public:
-    struct Frame { std::vector<float> vertices; std::array<std::vector<float>,2> exposure; RopeSolver::Texture noise;
+    struct Frame { std::shared_ptr<const SurfaceEvaluator::Mesh> sheet;  // clip position, normal, 0
+        std::shared_ptr<const std::array<std::vector<float>,2>> exposure; RopeSolver::Texture noise;
         std::vector<float> particles;  // 8 floats each, original PPU-path output
         RopeSolver::ParticleUniforms particleUniforms; RopeSolver::Matrix projection{}, view{};  // projection: P·V
         unsigned menus = 0; double menuHour = -1; RopeSolver::GlareWeights glare{}; };  // menu generation applied
@@ -26,7 +26,6 @@ public:
     struct Constants { std::array<RopeSolver::Texture,2> textures; RopeSolver::GlareWeights glare; };
     OriginalSimulation(const QString& shaders, const QString& reference, const QString& cpu,
                        const QString& spline, const QString& preset, double hour = -1);
-    ~OriginalSimulation();
     // Preset "clock": re-blend the menus for this hour on the next step.
     void setHour(double hour) { pendingHour_ = hour; }
     // Cursor on the canvas in NDC (x right, y up), or none: its motion pushes the weave slightly
@@ -54,7 +53,7 @@ private:
     SurfaceEvaluator::Vector scale1_{}, scale2_{}, offset_{};
     std::map<QString,float> hdr_;
     uint32_t particles_ = 0, particleLayer_ = 0;
-    struct Particles { std::vector<float> vertices; RopeSolver::ParticleUniforms uniforms; };
-    std::future<Particles> particleJob_;
+    // Drawn with the next update's sheet (the firmware double-buffers particle vertices too).
+    struct Particles { std::vector<float> vertices; RopeSolver::ParticleUniforms uniforms; } nextParticles_;
     Constants constants_;
 };

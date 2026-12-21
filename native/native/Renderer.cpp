@@ -23,69 +23,171 @@ GLenum pixelFormat(const QString& name) {
 Renderer::Renderer(const QString& directory, const QString& graphPath) :
     Renderer(directory, readObject(graphPath), QFileInfo(graphPath).absolutePath()) {}
 
-Renderer::Renderer(const QString& directory, QJsonObject graph, QString resourceRoot) :
-    root_(std::move(resourceRoot)), graph_(std::move(graph)) {
+// The pass graph is resolved here once (programs, targets, samplers, vertex arrays), so a
+// frame only binds and draws.
+Renderer::Renderer(const QString& directory, QJsonObject graph, QString resourceRoot) : root_(std::move(resourceRoot)) {
     if (!initializeOpenGLFunctions()) error("OpenGL 4.3 is required for the original-program baseline");
-    if (graph_.value("schema").toString() != "moyou.render-graph.v1") error("Unsupported render graph");
+    if (graph.value("schema").toString() != "moyou.render-graph.v1") error("Unsupported render graph");
     const auto manifest = readObject(QDir(directory).filePath("manifest.json"));
     if (manifest.value("schema").toString() != "moyou.native-shaders.v1") error("Unsupported shader manifest");
     const auto programs = manifest.value("programs").toObject();
-    glGenVertexArrays(1, &vertexArray_);
-    glBindVertexArray(vertexArray_);
-    glGenBuffers(1, &vertices_);
-    glGenBuffers(1, &indices_);
-    glGenBuffers(1, &meshVertices_);
-    glGenBuffers(1, &meshIndices_);
-    glGenBuffers(1, &particleRecords_);
-    glGenBuffers(1, &particleCorners_);
-    // Original corner stream (renderer image 0x0209bff0), attribute 8.
-    constexpr float corners[] = {0,0, 1,0, 1,1, 0,1};
-    glBindBuffer(GL_ARRAY_BUFFER, particleCorners_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
-    constexpr float quad[] = {
-        -1,-1,0,1, 0,1, 1,-1,0,1, 1,1, 1,1,0,1, 1,0, -1,1,0,1, 0,0,
-    };
-    glBindBuffer(GL_ARRAY_BUFFER, vertices_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
-    constexpr uint32_t triangles[] = {0,1,2,0,2,3};
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof triangles, triangles, GL_STATIC_DRAW);
-    if (graph_.contains("mesh")) bindMesh(QDir(root_).filePath(graph_.value("mesh").toString()));
-    for (const auto& value : graph_.value("passes").toArray()) {
-        auto specification = value.toObject();
-        auto name = specification.value("name").toString();
-        if (name.isEmpty()) error("Render pass has no name");
-        for (const auto& previous : passes_) if (previous.name == name) error("Duplicated original pass name: " + name);
+    createQuads();
+    if (graph.contains("mesh")) bindMesh(QDir(root_).filePath(graph.value("mesh").toString()));
+    const auto specifications = graph.value("passes").toArray();
+    for (const auto& value : specifications) {
+        const auto spec = value.toObject();
         Pass pass;
-        pass.name = name;
-        pass.specification = specification;
+        pass.name = spec.value("name").toString();
+        if (pass.name.isEmpty()) error("Render pass has no name");
+        if (passIndex(pass.name, passes_.size()) >= 0) error("Duplicated original pass name: " + pass.name);
+        const bool final = passes_.size() + 1 == size_t(specifications.size());
         pass.program = std::make_unique<GlProgram>(static_cast<QOpenGLFunctions_4_3_Core&>(*this), directory, programs,
-            specification.value("vertex").toString(), specification.value("fragment").toString(),
-            specification.value("alphaTest").toString() == "greater0");
-        const auto uniforms = specification.value("uniforms").toObject();
+            spec.value("vertex").toString(), spec.value("fragment").toString(), spec.value("alphaTest").toString() == "greater0",
+            spec.value("windowBottomUp").toBool(), spec.value("areaSampled").toBool());
+        const auto uniforms = spec.value("uniforms").toObject();
         for (auto i = uniforms.begin(); i != uniforms.end(); ++i) pass.program->set(i.key(), i.value().toArray());
+        pass.size = QSize(spec.value("width").toInt(),spec.value("height").toInt());   // 0: the output's
+        pass.heightDivisor = std::max(1, spec.value("heightDivisor").toInt(1));
+        pass.format = pixelFormat(spec.value("format").toString("rgba8"));
+        pass.type = spec.value("rectangle").toBool() ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
+        const auto geometry = spec.value("geometry").toString();
+        pass.geometry = geometry == "sheet" ? Geometry::Sheet : geometry == "particles" ? Geometry::Particles : Geometry::Quad;
+        pass.particleBit = unsigned(spec.value("particleBit").toInt(1));
+        pass.bottomUp = spec.value("bottomUp").toBool();
+        pass.mipmaps = spec.value("mipmaps").toBool();
+        if (pass.mipmaps && (final || pass.type != GL_TEXTURE_2D)) error("Original mipmap source needs an intermediate 2D target");
+        pass.add = spec.value("blend").toString() == "add";
+        if (spec.contains("blend") && !pass.add) error("Unadapted original blend mode");
+        const auto earlier = [&](const char* key) {
+            if (!spec.contains(key)) return -1;
+            const int index = passIndex(spec.value(key).toString(), passes_.size());
+            if (index < 0) error("Original blend pass has no base framebuffer");
+            return index;
+        };
+        pass.over = earlier("over");
+        pass.into = earlier("into");
+        while (pass.into >= 0 && passes_[size_t(pass.into)].into >= 0) pass.into = passes_[size_t(pass.into)].into;
+        const auto textures = spec.value("textures").toObject();
+        for (const auto& [unit, type] : pass.program->samplers()) {
+            (void)type;
+            if (!textures.contains(QString::number(unit))) error("Original texture binding is missing in " + pass.name);
+        }
+        for (auto i = textures.begin(); i != textures.end(); ++i) {
+            bool valid;
+            Binding binding;
+            binding.unit = i.key().toUInt(&valid);
+            if (!valid || !pass.program->samplers().contains(binding.unit)) error("Invalid original texture unit");
+            binding.type = pass.program->samplers().at(binding.unit);
+            const auto source = i.value().toObject();
+            binding.repeat = source.value("repeat").toBool();
+            bool mipmapped = false;
+            if (source.contains("native")) binding.supplied = source.value("native").toString();
+            else if (source.contains("pass")) {
+                binding.pass = passIndex(source.value("pass").toString(), passes_.size());
+                if (binding.pass < 0) error("Original pass samples a missing predecessor");
+                // Targets have their first row at the bottom; quads run texture v downwards.
+                binding.flip = !pass.bottomUp;
+                mipmapped = passes_[size_t(binding.pass)].mipmaps;
+                const int base = passes_[size_t(binding.pass)].into;
+                if (base >= 0) binding.pass = base;
+                if (passes_[size_t(binding.pass)].type != binding.type) error("Original pass samples an incompatible texture target");
+            } else
+                binding.file = imageTexture(QDir(root_).filePath(source.value("file").toString()),
+                    binding.repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE, binding.type);
+            binding.flip = source.value("flipY").toBool(binding.flip);
+            const auto wrap = [&](const char* key) -> GLint {
+                if (binding.type != GL_TEXTURE_2D) return GL_CLAMP_TO_EDGE;   // the shader adapter repeats
+                const auto mode = source.value(key).toString(binding.repeat ? "repeat" : "clamp");
+                if (mode == "repeat") return GL_REPEAT;
+                if (mode == "mirror") return GL_MIRRORED_REPEAT;
+                if (mode != "clamp") error("Unknown texture addressing: " + mode);
+                return GL_CLAMP_TO_EDGE;
+            };
+            binding.sampler = sampler(mipmapped ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR,
+                wrap("wrapS"), wrap("wrapT"),
+                source.value("level").toInt(-1));
+            pass.bindings.push_back(std::move(binding));
+        }
         passes_.push_back(std::move(pass));
     }
     if (passes_.empty()) error("Render graph has no original programs");
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_FRAMEBUFFER_SRGB);
-    glDisable(GL_DITHER);
 }
 
 Renderer::~Renderer() {
     if (readFence_) glDeleteSync(readFence_);
     if (readBuffer_) glDeleteBuffers(1, &readBuffer_);
     destroyTarget(readTarget_);
-    for (auto& pass : passes_) destroyTarget(pass.target);
+    for (auto& pass : passes_) {
+        destroyTarget(pass.target);
+        if (pass.cropArray) glDeleteVertexArrays(1, &pass.cropArray);
+        if (pass.cropBuffer) glDeleteBuffers(1, &pass.cropBuffer);
+    }
     glDeleteTextures(static_cast<GLsizei>(ownedTextures_.size()), ownedTextures_.data());
-    GLuint buffers[] = {vertices_, indices_, meshVertices_, meshIndices_, particleRecords_, particleCorners_};
-    glDeleteBuffers(6, buffers);
-    if (croppedQuad_) glDeleteBuffers(1, &croppedQuad_);
-    if (mappedQuad_) glDeleteBuffers(1, &mappedQuad_);
+    for (const auto& [key, id] : samplers_) glDeleteSamplers(1, &id);
+    const GLuint buffers[] = {quadBuffers_[0], quadBuffers_[1], meshVertices_, meshCoordinates_, meshIndices_, particleRecords_, particleCorners_, mappedQuad_};
+    glDeleteBuffers(8, buffers);
+    const GLuint arrays[] = {quadArrays_[0], quadArrays_[1], meshArray_, particleArray_, mappedArray_};
+    glDeleteVertexArrays(5, arrays);
     if (mappedProgram_) glDeleteProgram(mappedProgram_);
     destroyTarget(mappedTarget_);
-    glDeleteVertexArrays(1, &vertexArray_);
+}
+
+int Renderer::passIndex(const QString& name, size_t before) const {
+    for (size_t i = 0; i < before; ++i) if (passes_[i].name == name) return int(i);
+    return -1;
+}
+
+Renderer::Pass& Renderer::pass(const QString& name) {
+    const int index = passIndex(name, passes_.size());
+    if (index < 0) error("Missing original pass: " + name);
+    return passes_[size_t(index)];
+}
+
+GLuint Renderer::sampler(GLint minify, GLint wrapS, GLint wrapT, int level) {
+    auto& id = samplers_[{minify, wrapS, wrapT, level}];
+    if (id) return id;
+    glGenSamplers(1, &id);
+    glSamplerParameteri(id, GL_TEXTURE_MIN_FILTER, minify);
+    glSamplerParameteri(id, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(id, GL_TEXTURE_WRAP_S, wrapS);
+    glSamplerParameteri(id, GL_TEXTURE_WRAP_T, wrapT);
+    if (level >= 0) {
+        glSamplerParameterf(id, GL_TEXTURE_MIN_LOD, float(level));
+        glSamplerParameterf(id, GL_TEXTURE_MAX_LOD, float(level));
+    }
+    return id;
+}
+
+namespace {
+// Position (4) and texture coordinate (2) of a target-filling quad showing "rect" (top-left
+// origin) of the texture coordinates; v runs down the target, or up it.
+std::array<float,24> quadVertices(const QRectF& rect, bool bottomUp) {
+    const float u0 = float(rect.left()), u1 = float(rect.right());
+    float top = float(rect.top()), bottom = float(rect.bottom());
+    if (bottomUp) { top = 1 - top; bottom = 1 - bottom; }
+    return {-1,-1,0,1, u0,bottom, 1,-1,0,1, u1,bottom, -1,1,0,1, u0,top, 1,1,0,1, u1,top};
+}
+}
+
+void Renderer::createQuads() {
+    const auto quad = [&](GLuint array, GLuint buffer, const std::array<float,24>& vertices) {
+        glBindVertexArray(array);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(8);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(4 * sizeof(float)));
+    };
+    glGenVertexArrays(2, quadArrays_);
+    glGenBuffers(2, quadBuffers_);
+    for (int up = 0; up < 2; ++up) quad(quadArrays_[up], quadBuffers_[up], quadVertices(QRectF(0,0,1,1), up));
+    glBindVertexArray(0);
+}
+
+void Renderer::drawQuad(const Pass& pass) {
+    glBindVertexArray(pass.crop.isEmpty() ? quadArrays_[pass.bottomUp] : pass.cropArray);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
 Renderer::Target Renderer::createTarget(QSize size, GLenum format, GLenum type) {
@@ -138,31 +240,57 @@ GLuint Renderer::imageTexture(const QString& path, GLenum wrap, GLenum type) {
 void Renderer::bindMesh(const QString& path) {
     auto bytes = readBytes(path);
     if (bytes.size() != 128 * 128 * 9 * 4) error("Expected an unmodified 128 x 128 original mesh capture");
-    std::vector<float> vertices(static_cast<size_t>(bytes.size()) / 4);
-    for (size_t i = 0; i < vertices.size(); ++i) {
-        auto word = qFromLittleEndian<uint32_t>(bytes.constData() + i * 4);
-        vertices[i] = std::bit_cast<float>(word);
-        if (!std::isfinite(vertices[i])) error("Non-finite original mesh coordinate");
+    std::vector<float> vertices(128 * 128 * 8), coordinates(128 * 128 * 2);
+    for (size_t i = 0; i < 128 * 128 * 9; ++i) {
+        const float value = std::bit_cast<float>(qFromLittleEndian<uint32_t>(bytes.constData() + i * 4));
+        if (!std::isfinite(value)) error("Non-finite original mesh coordinate");
+        const size_t vertex = i / 9, component = i % 9;
+        if (component < 7) vertices[vertex * 8 + component] = value;
+        else coordinates[vertex * 2 + component - 7] = value;
     }
-    mesh(vertices);
+    mesh(vertices.data());
+    meshCoordinates(coordinates);
 }
 
-void Renderer::mesh(const std::vector<float>& vertices) {
-    // Live meshes come from SurfaceEvaluator, which rejects non-finite results; captures are
-    // checked where they are read.
-    if (vertices.size() != 128 * 128 * 9) error("Wrong-sized original surface mesh");
-    glBindBuffer(GL_ARRAY_BUFFER, meshVertices_);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)), vertices.data(), GL_STREAM_DRAW);
-    if (indexCount_) return;
-    std::vector<uint32_t> triangles;
-    for (uint32_t y = 0; y < 127; ++y)
-        for (uint32_t x = 0; x < 127; ++x) {
-            auto a = y * 128 + x, b = a + 128;
-            triangles.insert(triangles.end(), {a,b,a+1,a+1,b,b+1});
-        }
-    indexCount_ = static_cast<GLsizei>(triangles.size());
+void Renderer::createMesh() {
+    if (meshArray_) return;
+    std::vector<uint16_t> strips;   // the firmware's 127 strips
+    for (unsigned y = 0; y < 127; ++y) {
+        for (unsigned x = 0; x < 128; ++x)
+            for (unsigned row : {y, y + 1}) strips.push_back(uint16_t(row * 128 + x));
+        strips.push_back(0xffff);
+    }
+    indexCount_ = static_cast<GLsizei>(strips.size());
+    glGenVertexArrays(1, &meshArray_);
+    glGenBuffers(1, &meshVertices_);
+    glGenBuffers(1, &meshCoordinates_);
+    glGenBuffers(1, &meshIndices_);
+    glBindVertexArray(meshArray_);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshIndices_);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(triangles.size() * sizeof(uint32_t)), triangles.data(), GL_STATIC_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(strips.size() * sizeof(uint16_t)), strips.data(), GL_STATIC_DRAW);
+    for (GLuint i : {0u, 8u, 9u}) glEnableVertexAttribArray(i);
+    glBindBuffer(GL_ARRAY_BUFFER, meshVertices_);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+    glVertexAttribPointer(9, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), reinterpret_cast<void*>(4 * sizeof(float)));
+    glBindBuffer(GL_ARRAY_BUFFER, meshCoordinates_);
+    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+    glBindVertexArray(0);
+}
+
+// Live meshes come from SurfaceEvaluator, which rejects non-finite results; captures are
+// checked where they are read.
+void Renderer::mesh(const float* vertices) {
+    createMesh();
+    glBindBuffer(GL_ARRAY_BUFFER, meshVertices_);
+    glBufferData(GL_ARRAY_BUFFER, 128 * 128 * 8 * sizeof(float), vertices, GL_STREAM_DRAW);
+    meshReady_ = true;
+}
+
+void Renderer::meshCoordinates(const std::vector<float>& coordinates) {
+    if (coordinates.size() != 128 * 128 * 2) error("Wrong-sized original sheet coordinates");
+    createMesh();
+    glBindBuffer(GL_ARRAY_BUFFER, meshCoordinates_);
+    glBufferData(GL_ARRAY_BUFFER, 128 * 128 * 2 * sizeof(float), coordinates.data(), GL_STATIC_DRAW);
 }
 
 void Renderer::texture(const QString& name, QSize size, const void* rgba, bool floating, bool rectangle) {
@@ -186,73 +314,73 @@ void Renderer::texture(const QString& name, QSize size, const void* rgba, bool f
     glTexParameteri(type, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-void Renderer::fragmentUniform(const QString& name, const QString& parameter, const QJsonArray& values) {
-    for (auto& pass : passes_) if (pass.name == name) { pass.program->set(parameter, values, 2); return; }
-    error("Missing original pass for uniform update: " + name);
-}
-
 void Renderer::uniform(const QString& name, const QString& parameter, const QJsonArray& values) {
-    for (auto& pass : passes_) if (pass.name == name) { pass.program->set(parameter, values); return; }
-    error("Missing original pass for uniform update: " + name);
+    pass(name).program->set(parameter, values);
 }
 
-void Renderer::quadRect(const QString& pass, QRectF rect) {
-    if (rect.isEmpty()) quadRects_.erase(pass); else quadRects_[pass] = rect;
+Renderer::Parameter Renderer::parameter(const QString& name, const QString& parameter, unsigned stages) {
+    auto& program = *pass(name).program;
+    const auto& bindings = program.bindings(parameter, stages);
+    if (!bindings.found) error("Unknown original parameter: " + parameter);
+    return {&program, &bindings};
 }
 
-void Renderer::drawFullscreen(const QRectF* rect) {
-    if (rect) {
-        // Same quad as vertices_ (texture v runs top to bottom) over the sub-rectangle.
-        const float u0 = float(rect->left()), u1 = float(rect->right()), v0 = float(rect->top()), v1 = float(rect->bottom());
-        const float quad[] = {-1,-1,0,1, u0,v1, 1,-1,0,1, u1,v1, 1,1,0,1, u1,v0, -1,1,0,1, u0,v0};
-        if (!croppedQuad_) glGenBuffers(1, &croppedQuad_);
-        glBindBuffer(GL_ARRAY_BUFFER, croppedQuad_);
-        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
-    } else
-        glBindBuffer(GL_ARRAY_BUFFER, vertices_);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_);
-    for (GLuint i = 0; i < 16; ++i) glDisableVertexAttribArray(i);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(8);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
-    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(4 * sizeof(float)));
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+void Renderer::quadRect(const QString& name, QRectF rect) {
+    auto& target = pass(name);
+    if (target.crop == rect) return;
+    target.crop = rect;
+    if (rect.isEmpty()) return;
+    const auto vertices = quadVertices(rect, target.bottomUp);
+    if (!target.cropArray) {
+        glGenVertexArrays(1, &target.cropArray);
+        glGenBuffers(1, &target.cropBuffer);
+        glBindVertexArray(target.cropArray);
+        glBindBuffer(GL_ARRAY_BUFFER, target.cropBuffer);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(8);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+        glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(4 * sizeof(float)));
+        glBindVertexArray(0);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, target.cropBuffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices.data(), GL_STATIC_DRAW);
 }
 
 void Renderer::particles(const std::vector<float>& records) {
     if (records.size() % 8 || records.size() / 8 > 0x4000) error("Wrong-sized original particle records");
+    if (!particleArray_) {
+        glGenVertexArrays(1, &particleArray_);
+        glGenBuffers(1, &particleRecords_);
+        glGenBuffers(1, &particleCorners_);
+        glBindVertexArray(particleArray_);
+        // Original corner stream (renderer image 0x0209bff0), attribute 8.
+        constexpr float corners[] = {0,0, 1,0, 1,1, 0,1};
+        glBindBuffer(GL_ARRAY_BUFFER, particleCorners_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(8);
+        glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+        // RSX frequency dividers: corners per vertex, particle records per quad.
+        glBindBuffer(GL_ARRAY_BUFFER, particleRecords_);
+        for (GLuint i : {0u, 11u}) {
+            glEnableVertexAttribArray(i);
+            glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), reinterpret_cast<void*>(i ? 4 * sizeof(float) : 0));
+            glVertexAttribDivisor(i, 1);
+        }
+        glBindVertexArray(0);
+    }
     glBindBuffer(GL_ARRAY_BUFFER, particleRecords_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(records.size() * sizeof(float)), records.data(), GL_STREAM_DRAW);
     particleCount_ = static_cast<GLsizei>(records.size() / 8);
 }
 
-void Renderer::drawParticles(unsigned bit) {
-    for (GLuint i = 0; i < 16; ++i) glDisableVertexAttribArray(i);
-    if (!particleCount_ || !(particleMask_ & bit) || particleScale_ <= 0) return;
-    // RSX frequency dividers: corners per vertex, particle records per quad.
-    glBindBuffer(GL_ARRAY_BUFFER, particleCorners_);
-    glEnableVertexAttribArray(8);
-    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
-    glBindBuffer(GL_ARRAY_BUFFER, particleRecords_);
-    for (GLuint i : {0u, 11u}) {
-        glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), reinterpret_cast<void*>(i ? 4 * sizeof(float) : 0));
-        glVertexAttribDivisor(i, 1);
+void Renderer::drawParticles() {
+    glBindVertexArray(particleArray_);
+    // The blend constant clamps to 1, so an intensity above it takes a second draw.
+    for (float scale = particleScale_; scale > 0; scale -= 1) {
+        if (scale >= 1) glBlendFunc(GL_ONE,GL_ONE);
+        else { glBlendColor(scale,scale,scale,scale); glBlendFunc(GL_CONSTANT_COLOR,GL_ONE); }
+        glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, particleCount_);
     }
-    glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, particleCount_);
-    for (GLuint i : {0u, 11u}) glVertexAttribDivisor(i, 0);
-}
-
-void Renderer::drawMesh() {
-    if (!indexCount_) error("Original sheet pass has no mesh source");
-    glBindBuffer(GL_ARRAY_BUFFER, meshVertices_);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshIndices_);
-    for (GLuint i = 0; i < 16; ++i) glDisableVertexAttribArray(i);
-    for (GLuint i : {0u, 8u, 9u}) glEnableVertexAttribArray(i);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 9 * sizeof(float), nullptr);
-    glVertexAttribPointer(9, 3, GL_FLOAT, GL_FALSE, 9 * sizeof(float), reinterpret_cast<void*>(4 * sizeof(float)));
-    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, 9 * sizeof(float), reinterpret_cast<void*>(7 * sizeof(float)));
-    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
 }
 
 void Renderer::render(GLuint destination, QSize size) {
@@ -288,7 +416,14 @@ void Renderer::drawMapped(GLuint destination, QSize size) {
         GLint ok = 0;
         glGetProgramiv(mappedProgram_, GL_LINK_STATUS, &ok);
         if (!ok) error("Mapped output shader failed to link");
+        glGenVertexArrays(1, &mappedArray_);
         glGenBuffers(1, &mappedQuad_);
+        glBindVertexArray(mappedArray_);
+        glBindBuffer(GL_ARRAY_BUFFER, mappedQuad_);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
     }
     // Corners in fan order; the offscreen texture's row 0 is the image bottom.
     const std::array<QPointF, 4> positions{QPointF(-1, 1), QPointF(1, 1), QPointF(1, -1), QPointF(-1, -1)};
@@ -297,7 +432,7 @@ void Renderer::drawMapped(GLuint destination, QSize size) {
         quad[i * 4 + 0] = float(positions[i].x()); quad[i * 4 + 1] = float(positions[i].y());
         quad[i * 4 + 2] = float(mappedCorners_[i].x()); quad[i * 4 + 3] = float(1 - mappedCorners_[i].y());
     }
-    glBindVertexArray(vertexArray_);
+    glBindVertexArray(mappedArray_);
     glBindFramebuffer(GL_FRAMEBUFFER, destination);
     glViewport(0, 0, size.width(), size.height());
     glDisable(GL_BLEND);
@@ -306,12 +441,8 @@ void Renderer::drawMapped(GLuint destination, QSize size) {
     glBindTexture(GL_TEXTURE_2D, mappedTarget_.texture);
     glBindBuffer(GL_ARRAY_BUFFER, mappedQuad_);
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
-    for (GLuint i = 0; i < 16; ++i) glDisableVertexAttribArray(i);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
     glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    glBindVertexArray(0);
     glUseProgram(0);
     if (auto status = glGetError(); status != GL_NO_ERROR) error("Mapped output failed, OpenGL error " + QString::number(status, 16));
 }
@@ -325,114 +456,112 @@ void Renderer::renderGraph(GLuint destination, QSize size) {
     glDisable(GL_CULL_FACE);
     glDisable(GL_FRAMEBUFFER_SRGB);
     glDisable(GL_DITHER);
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
     glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-    glBindVertexArray(vertexArray_);
-    std::map<QString, Target*> previous;
+    glBlendEquation(GL_FUNC_ADD);
+    static const QByteArray dumpDirectory = qgetenv("MOYOU_DUMP_PASSES");
+    unsigned units = 0;
     for (size_t index = 0; index < passes_.size(); ++index) {
         auto& pass = passes_[index];
-        const auto& spec = pass.specification;
-        QSize dimensions(spec.value("width").toInt(size.width()), spec.value("height").toInt(size.height()));
-        if (dimensions.width() < 1 || dimensions.height() < 1) error("Invalid original render-target size");
-        bool final = index + 1 == passes_.size();
-        const bool signedBlend = final && spec.value("blend").toString() == "add";
+        const bool final = index + 1 == passes_.size(), direct = final && pass.into < 0 && !pass.add;
+        const QSize dimensions(pass.size.width() > 0 ? pass.size.width() : size.width(),
+            pass.size.height() > 0 ? pass.size.height() : std::max(1,size.height() / pass.heightDivisor));
         if (final && dimensions != size) error("Final original pass size differs from its output surface");
-        if ((!final || signedBlend) && pass.target.size != dimensions) {
-            destroyTarget(pass.target);
-            pass.target = createTarget(dimensions, pixelFormat(spec.value("format").toString(signedBlend ? "rgba16f" : "rgba8")),
-                spec.value("rectangle").toBool() ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D);
+        auto& target = pass.into >= 0 ? passes_[size_t(pass.into)].target : pass.target;
+        if (pass.into >= 0 && target.size != dimensions) error("Original blend pass differs in size from its base");
+        if (!direct && pass.into < 0 && target.size != dimensions) {
+            destroyTarget(target);
+            target = createTarget(dimensions, pass.format, pass.type);
         }
-        const auto framebuffer = final && !signedBlend ? destination : pass.target.framebuffer;
+        const auto framebuffer = direct ? destination : target.framebuffer;
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-        glViewport(0, 0, dimensions.width(), dimensions.height());
-        glDisable(GL_BLEND);
-        glClearColor(0,0,0,0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        const auto geometry = spec.value("geometry").toString();
-        if ((geometry == "sheet" || geometry == "particles") && geometryViewport_ != QRectF(0,0,1,1)) {
-            const double width = dimensions.width() / geometryViewport_.width(), height = dimensions.height() / geometryViewport_.height();
-            glViewport(GLint(std::lround(-geometryViewport_.left() * width)),
-                GLint(std::lround(-(1 - geometryViewport_.bottom()) * height)),
-                GLsizei(std::lround(width)), GLsizei(std::lround(height)));
-        }
-        if (spec.contains("over")) {
-            auto base = previous.find(spec.value("over").toString());
-            if (base == previous.end()) error("Original blend pass has no base framebuffer");
-            glBindFramebuffer(GL_READ_FRAMEBUFFER,base->second->framebuffer);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER,framebuffer);
-            glBlitFramebuffer(0,0,base->second->size.width(),base->second->size.height(),
+        if (pass.over >= 0) {
+            const auto& base = passes_[size_t(pass.over)].into >= 0 ? passes_[size_t(passes_[size_t(pass.over)].into)].target
+                                                                    : passes_[size_t(pass.over)].target;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER,base.framebuffer);
+            glBlitFramebuffer(0,0,base.size.width(),base.size.height(),
                 0,0,dimensions.width(),dimensions.height(),GL_COLOR_BUFFER_BIT,GL_NEAREST);
-            glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer);
+        } else if (pass.into < 0 && (pass.geometry != Geometry::Quad || pass.add)) {
+            glClearColor(0,0,0,0);
+            glClear(GL_COLOR_BUFFER_BIT);
         }
-        if (spec.value("blend").toString() == "add") {
-            glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
-            if (geometry == "particles" && particleScale_ != 1) {
-                glBlendColor(particleScale_,particleScale_,particleScale_,particleScale_);
-                glBlendFunc(GL_CONSTANT_COLOR,GL_ONE);
-            } else glBlendFunc(GL_ONE,GL_ONE);
-        } else if (spec.contains("blend")) error("Unadapted original blend mode");
-        pass.program->bind();
-        const auto bindings = spec.value("textures").toObject();
-        for (const auto& [unit, type] : pass.program->samplers()) {
-            (void)type;
-            if (!bindings.contains(QString::number(unit))) error("Original texture binding is missing in " + pass.name);
-        }
-        for (auto i = bindings.begin(); i != bindings.end(); ++i) {
-            bool valid;
-            auto unit = i.key().toUInt(&valid);
-            if (!valid || !pass.program->samplers().contains(unit)) error("Invalid original texture unit");
-            auto type = pass.program->samplers().at(unit);
-            auto binding = i.value().toObject();
-            glActiveTexture(GL_TEXTURE0 + unit);
-            GLuint texture;
-            bool flip = false;
-            QSize sourceSize;
-            if (binding.contains("native")) {
-                auto dependency = suppliedTextures_.find(binding.value("native").toString());
-                if (dependency == suppliedTextures_.end() || dependency->second.type != type)
-                    error("Missing or incompatible native texture in " + pass.name);
-                texture = dependency->second.texture;
-                sourceSize = dependency->second.size;
-            } else if (binding.contains("pass")) {
-                auto dependency = previous.find(binding.value("pass").toString());
-                if (dependency == previous.end()) error("Original pass samples a missing predecessor");
-                if (dependency->second->type != type) error("Original pass samples an incompatible texture target");
-                texture = dependency->second->texture;
-                sourceSize = dependency->second->size;
-                flip = true;
-            } else {
-                texture = imageTexture(QDir(root_).filePath(binding.value("file").toString()),
-                    binding.value("repeat").toBool() ? GL_REPEAT : GL_CLAMP_TO_EDGE, type);
-                sourceSize = imageSizes_.at(texture);
+        const bool nothing = pass.geometry == Geometry::Particles &&
+            (!particleCount_ || !(particleMask_ & pass.particleBit) || particleScale_ <= 0);
+        if (!nothing) {
+            if (pass.geometry != Geometry::Quad && geometryViewport_ != QRectF(0,0,1,1)) {
+                const double width = dimensions.width() / geometryViewport_.width(), height = dimensions.height() / geometryViewport_.height();
+                glViewport(GLint(std::lround(-geometryViewport_.left() * width)),
+                    GLint(std::lround(-(1 - geometryViewport_.bottom()) * height)),
+                    GLsizei(std::lround(width)), GLsizei(std::lround(height)));
+            } else glViewport(0, 0, dimensions.width(), dimensions.height());
+            if (pass.add) { glEnable(GL_BLEND); glBlendFunc(GL_ONE,GL_ONE); }
+            else glDisable(GL_BLEND);
+            pass.program->bind();
+            for (const auto& binding : pass.bindings) {
+                GLuint texture = binding.file;
+                QSize sourceSize;
+                if (texture) sourceSize = imageSizes_.at(texture);
+                else {
+                    const Target* source = nullptr;
+                    if (binding.pass >= 0) source = &passes_[size_t(binding.pass)].target;
+                    else if (const auto supplied = suppliedTextures_.find(binding.supplied); supplied != suppliedTextures_.end())
+                        source = &supplied->second;
+                    if (!source || source->type != binding.type) error("Missing or incompatible native texture in " + pass.name);
+                    texture = source->texture;
+                    sourceSize = source->size;
+                }
+                pass.program->orientTexture(binding.unit, binding.flip, sourceSize, binding.repeat);
+                glActiveTexture(GL_TEXTURE0 + binding.unit);
+                glBindTexture(binding.type, texture);
+                glBindSampler(binding.unit, binding.sampler);
+                units |= 1u << binding.unit;
             }
-            pass.program->orientTexture(unit, binding.value("flipY").toBool(flip), sourceSize,binding.value("repeat").toBool());
-            glBindTexture(type, texture);
-            if (type == GL_TEXTURE_2D) {
-                glTexParameterf(type,GL_TEXTURE_MIN_LOD,binding.value("level").toInt());
-                glTexParameterf(type,GL_TEXTURE_MAX_LOD,binding.contains("level") ? binding.value("level").toInt() : 1000);
+            switch (pass.geometry) {
+            case Geometry::Quad: drawQuad(pass); break;
+            case Geometry::Particles: drawParticles(); break;
+            case Geometry::Sheet:
+                if (!meshReady_) error("Original sheet pass has no mesh source");
+                glBindVertexArray(meshArray_);
+                glDrawElements(GL_TRIANGLE_STRIP, indexCount_, GL_UNSIGNED_SHORT, nullptr);
+                break;
             }
         }
-        if (spec.value("geometry").toString() == "sheet") drawMesh();
-        else if (spec.value("geometry").toString() == "particles") drawParticles(unsigned(spec.value("particleBit").toInt(1)));
-        else {
-            const auto crop = quadRects_.find(pass.name);
-            drawFullscreen(crop == quadRects_.end() ? nullptr : &crop->second);
-        }
-        if (spec.value("mipmaps").toBool()) {
-            if (final || pass.target.type != GL_TEXTURE_2D) error("Original mipmap source needs an intermediate 2D target");
-            glBindTexture(GL_TEXTURE_2D,pass.target.texture);
-            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_NEAREST);
+        if (pass.mipmaps) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D,target.texture);
             glGenerateMipmap(GL_TEXTURE_2D);
         }
-        if (auto status = glGetError(); status != GL_NO_ERROR)
-            error("Original pass " + pass.name + " failed, OpenGL error " + QString::number(status, 16));
-        previous[pass.name] = &pass.target;
-        if (signedBlend) {
-            // Preserve negative dither cancellation until the final display clamp.
-            glBindFramebuffer(GL_READ_FRAMEBUFFER,pass.target.framebuffer);
+        if (!dumpDirectory.isEmpty() && !direct) dump(pass,target);
+        if (final && !direct) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER,target.framebuffer);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER,destination);
             glBlitFramebuffer(0,0,size.width(),size.height(),0,0,size.width(),size.height(),GL_COLOR_BUFFER_BIT,GL_NEAREST);
         }
     }
+    // Leave nothing behind that a host scene graph would not expect.
+    for (GLuint unit = 0; unit < 16; ++unit) if (units & (1u << unit)) glBindSampler(unit,0);
+    glBindVertexArray(0);
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glDisable(GL_BLEND);
+    if (auto status = glGetError(); status != GL_NO_ERROR) error("Original passes failed, OpenGL error " + QString::number(status, 16));
+}
+
+// Development: MOYOU_DUMP_PASSES=<directory> writes every pass's target (RGBA32F rows, bottom
+// first) and constant banks, to compare with a capture of the console (dev/compare_console.py).
+void Renderer::dump(const Pass& pass, const Target& target) {
+    const QDir directory(qEnvironmentVariable("MOYOU_DUMP_PASSES"));
+    const auto save = [&](const QString& suffix, const void* data, size_t bytes) {
+        QFile file(directory.filePath(pass.name + suffix));
+        if (!file.open(QIODevice::WriteOnly) || file.write(static_cast<const char*>(data),qint64(bytes)) != qint64(bytes))
+            error("Cannot write " + file.fileName());
+    };
+    std::vector<float> pixels(size_t(target.size.width()) * target.size.height() * 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,target.framebuffer);
+    glReadPixels(0,0,target.size.width(),target.size.height(),GL_RGBA,GL_FLOAT,pixels.data());
+    save(QString("-%1x%2.f32").arg(target.size.width()).arg(target.size.height()),pixels.data(),pixels.size() * sizeof(float));
+    save(".vc",pass.program->vertexConstants().data(),pass.program->vertexConstants().size() * sizeof(float));
+    save(".fc",pass.program->fragmentConstants().data(),pass.program->fragmentConstants().size() * sizeof(float));
 }
 
 QImage Renderer::capture(QSize size) {

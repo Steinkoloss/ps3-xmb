@@ -21,6 +21,10 @@
       <label>The cursor moves the sparkles and, slightly, the weave (not on the real console)</label>
       <default>true</default>
     </entry>
+    <entry name="PauseCovered" type="Bool">
+      <label>Stop drawing a screen while a maximized or fullscreen window covers it</label>
+      <default>true</default>
+    </entry>
     <entry name="FrameRate" type="Int">
       <label>Frames per second, 10-60 (the motion stays real-time)</label>
       <default>60</default>

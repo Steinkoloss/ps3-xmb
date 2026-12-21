@@ -22,17 +22,23 @@ public:
     // Asynchronous float capture: render and start a PBO read; collect waits for it.
     void requestFloat(QSize size);
     std::vector<float> collectFloat();
-    void mesh(const std::vector<float>& vertices);
+    // The 128 x 128 sheet: 8 floats per vertex (clip position, normal, unused) every frame, and
+    // its texture coordinates (2 floats), which never change.
+    void mesh(const float* vertices);
+    void meshCoordinates(const std::vector<float>& coordinates);
     // Original particle records: 8 floats each (position+size, rotation), drawn as instanced quads.
     void particles(const std::vector<float>& records);
     // Firmware draw mask: a particle pass draws when its "particleBit" is set.
     void particleMask(unsigned mask) { particleMask_ = mask; }
     // Sparkle intensity: particle passes add scale x their colour (1 is the original, 0 skips
-    // the draw). Their targets are floating point, so the blend constant is not clamped to 1.
+    // the draw). The blend constant clamps to 1 on their 8-bit target; above 1 they draw twice.
     void particleScale(float scale) { particleScale_ = std::max(0.0f, scale); }
     void texture(const QString& name, QSize size, const void* rgba, bool floating = false, bool rectangle = false);
     void uniform(const QString& pass, const QString& parameter, const QJsonArray& values);
-    void fragmentUniform(const QString& pass, const QString& parameter, const QJsonArray& values);
+    // Per-frame parameters: resolve the name once, then set plain floats. stages as GlProgram::set.
+    struct Parameter { GlProgram* program = nullptr; const GlProgram::Bindings* bindings = nullptr; };
+    Parameter parameter(const QString& pass, const QString& name, unsigned stages = 3);
+    void set(const Parameter& parameter, const float* values, int count) { parameter.program->set(*parameter.bindings, values, count); }
     // Fullscreen pass texture coordinates over a sub-rectangle (top-left origin, 0-1): a
     // screen showing one part of a wider canvas. Empty restores the full quad.
     void quadRect(const QString& pass, QRectF rect);
@@ -46,30 +52,46 @@ public:
     void mapping(QSize source, const std::array<QPointF, 4>& corners) { mappedSize_ = source; mappedCorners_ = corners; }
 private:
     struct Target { GLuint texture=0, framebuffer=0; QSize size; GLenum type=GL_TEXTURE_2D; };
-    struct Pass { QString name; QJsonObject specification; std::unique_ptr<GlProgram> program; Target target; };
+    enum class Geometry { Quad, Sheet, Particles };
+    // One texture of a pass: an earlier pass's target, a supplied texture or a decoded file.
+    struct Binding { GLuint unit=0, sampler=0, file=0; GLenum type=GL_TEXTURE_2D; int pass=-1; QString supplied;
+        bool flip=false, repeat=false; };
+    // A pass draws into its own target, into an earlier pass's ("into": what is there stays, as
+    // the firmware blends onto the framebuffer), or, last and without blending, into the output.
+    struct Pass { QString name; std::unique_ptr<GlProgram> program; Target target; std::vector<Binding> bindings;
+        QSize size; int heightDivisor=1; GLenum format=GL_RGBA8, type=GL_TEXTURE_2D; Geometry geometry=Geometry::Quad;
+        unsigned particleBit=1; int into=-1, over=-1; bool add=false, mipmaps=false, bottomUp=false;
+        QRectF crop; GLuint cropArray=0, cropBuffer=0; };
+    Pass& pass(const QString& name);
+    int passIndex(const QString& name, size_t before) const;
+    GLuint sampler(GLint minify, GLint wrapS, GLint wrapT, int level);
+    void dump(const Pass& pass, const Target& target);
     Target createTarget(QSize size, GLenum format, GLenum type=GL_TEXTURE_2D);
     GLuint imageTexture(const QString& path, GLenum wrap, GLenum type);
     void destroyTarget(Target& target);
     void bindMesh(const QString& path);
-    void drawFullscreen(const QRectF* rect = nullptr);
+    void createQuads();
+    void drawQuad(const Pass& pass);
     void renderGraph(GLuint destination, QSize size);
     void drawMapped(GLuint destination, QSize size);
-    void drawMesh();
-    void drawParticles(unsigned bit);
+    void drawParticles();
     std::vector<Pass> passes_;
     std::map<QString, GLuint> images_;
     std::map<GLuint,QSize> imageSizes_;
     std::map<QString, Target> suppliedTextures_;
     std::vector<GLuint> ownedTextures_;
-    GLuint vertexArray_=0, vertices_=0, indices_=0, meshVertices_=0, meshIndices_=0;
+    // Vertex arrays: full quads (texture v running down or up the target), sheet, particles.
+    GLuint quadArrays_[2]{}, quadBuffers_[2]{}, meshArray_=0, particleArray_=0, meshVertices_=0, meshCoordinates_=0, meshIndices_=0;
+    std::map<std::array<int,4>, GLuint> samplers_;
+    void createMesh();
     GLsizei indexCount_=0, particleCount_=0;
-    GLuint particleRecords_=0, particleCorners_=0, croppedQuad_=0;
-    std::map<QString, QRectF> quadRects_;
+    bool meshReady_=false;
+    GLuint particleRecords_=0, particleCorners_=0;
     QRectF geometryViewport_{0,0,1,1};
     QSize mappedSize_;
     std::array<QPointF, 4> mappedCorners_{};
     Target mappedTarget_;
-    GLuint mappedProgram_=0, mappedQuad_=0;
+    GLuint mappedProgram_=0, mappedArray_=0, mappedQuad_=0;
     unsigned particleMask_=~0u;
     float particleScale_=1;
     Target readTarget_;
@@ -77,5 +99,4 @@ private:
     GLsync readFence_=nullptr;
     QSize readSize_;
     QString root_;
-    QJsonObject graph_;
 };

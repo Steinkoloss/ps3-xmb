@@ -6,6 +6,7 @@
 #include "GuestMemory.h"
 #endif
 #include "CellEstimate.h"
+#include "ParticleLoop.h"
 #include "Sha256.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -1726,8 +1727,9 @@ RopeSolver::ExposureTables RopeSolver::exposure(float value, float white, float 
         glare[i] = exposureHalf((ratio * (L - threshold)) * 0.125f);
     }
     ExposureTables tables;
+    std::array<std::vector<float>, 2> rgba;
     for (unsigned table = 0; table < 2; ++table) {
-        auto& output = tables.rgba[table];
+        auto& output = rgba[table];
         output.assign(128 * 128 * 4, 0.0f);
         for (unsigned y = 0; y < 128; ++y)
             for (unsigned x = 0; x < 128; ++x) {
@@ -1744,6 +1746,7 @@ RopeSolver::ExposureTables RopeSolver::exposure(float value, float white, float 
                 }
             }
     }
+    tables.rgba = std::make_shared<const std::array<std::vector<float>, 2>>(std::move(rgba));
     const auto state = vm_read32(toneObject + 0x150);
     tables.noise = {32, 32, exposureNoise()};
     if (verifyNative()) {
@@ -1751,8 +1754,8 @@ RopeSolver::ExposureTables RopeSolver::exposure(float value, float white, float 
         vm_write32(toneObject + 0x150, state);
         const auto original = exposureOriginal(value, white, threshold, gamma, dither);
         for (unsigned table = 0; table < 2; ++table)
-            reportDifference(table ? "exposure glare table" : "exposure tone table", tables.rgba[table].data(),
-                original.rgba[table].data(), tables.rgba[table].size() * sizeof(float));
+            reportDifference(table ? "exposure glare table" : "exposure tone table", (*tables.rgba)[table].data(),
+                (*original.rgba)[table].data(), (*tables.rgba)[table].size() * sizeof(float));
         reportDifference("exposure noise", tables.noise.rgba.data(), original.noise.rgba.data(), tables.noise.rgba.size());
         if (vm_read32(toneObject + 0x150) != after) std::fprintf(stderr, "native exposure: 4 bytes differ (RNG word)\n");
     }
@@ -1775,9 +1778,10 @@ RopeSolver::ExposureTables RopeSolver::exposureOriginal(float value, float white
     cpu.gpr[3] = toneObject;
     moyou_rope_func_02071794(&cpu); drain(&cpu);
     ExposureTables tables;
+    std::array<std::vector<float>, 2> rgba;
     for (unsigned table = 0; table < 2; ++table) {
         auto address = lockedTextures.at(0x3001 + table)[0];
-        auto& output = tables.rgba[table];
+        auto& output = rgba[table];
         output.resize(128 * 128 * 4);
         for (unsigned pixel = 0; pixel < 128 * 128; ++pixel) {
             for (unsigned channel = 0; channel < 2; ++channel) {
@@ -1799,6 +1803,7 @@ RopeSolver::ExposureTables RopeSolver::exposureOriginal(float value, float white
             if (table == 0) output[pixel * 4 + 3] = 1;
         }
     }
+    tables.rgba = std::make_shared<const std::array<std::vector<float>, 2>>(std::move(rgba));
     const auto address = lockedTextures.at(0x3003)[0];
     tables.noise = {32,32,std::vector<uint8_t>(vm_base + address, vm_base + address + 32 * 32 * 4)};
     return tables;
@@ -2443,92 +2448,6 @@ extern void moyou_rope_func_02087B50(ppu_context*);
 #endif
 
 namespace {
-struct Lanes { float v[4]; float& operator[](int i) { return v[i]; } float operator[](int i) const { return v[i]; } };
-// One permission check per quadword, then plain big-endian words (same as four checked reads).
-Lanes loadLanes(uint32_t address) {
-    check(address, 16);
-    uint32_t w[4]; std::memcpy(w, vm_base + address, 16);
-    Lanes l; for (int i = 0; i < 4; ++i) l[i] = std::bit_cast<float>(__builtin_bswap32(w[i]));
-    return l;
-}
-void storeLanes(uint32_t address, const Lanes& l) {
-    check(address, 16, true);
-    uint32_t w[4]; for (int i = 0; i < 4; ++i) w[i] = __builtin_bswap32(std::bit_cast<uint32_t>(l[i]));
-    std::memcpy(vm_base + address, w, 16);
-}
-Lanes operator+(const Lanes& a, const Lanes& b) { Lanes r; for (int i = 0; i < 4; ++i) r[i] = a[i] + b[i]; return r; }
-Lanes operator-(const Lanes& a, const Lanes& b) { Lanes r; for (int i = 0; i < 4; ++i) r[i] = a[i] - b[i]; return r; }
-Lanes operator*(const Lanes& a, const Lanes& b) { Lanes r; for (int i = 0; i < 4; ++i) r[i] = a[i] * b[i]; return r; }
-Lanes operator*(const Lanes& a, float s) { Lanes r; for (int i = 0; i < 4; ++i) r[i] = a[i] * s; return r; }
-Lanes withW(Lanes a, float w) { a[3] = w; return a; }
-// 0x0202b4f4: columns at m; y*c1, then x*c0, z*c2, w*c3 fused in that order.
-Lanes transform(uint32_t m, const Lanes& v) {
-    const auto c0 = loadLanes(m), c1 = loadLanes(m + 0x10), c2 = loadLanes(m + 0x20), c3 = loadLanes(m + 0x30);
-    Lanes r;
-    for (int i = 0; i < 4; ++i) {
-        float t = v[1] * c1[i];
-        t = std::fma(v[0], c0[i], t);
-        t = std::fma(v[2], c2[i], t);
-        r[i] = std::fma(v[3], c3[i], t);
-    }
-    return r;
-}
-// 0x020586f8: Park-Miller step, mantissa into [2,4), minus 3.
-float lcg(uint32_t& state) {
-    state *= 16807u;
-    return std::bit_cast<float>(((state >> 9) & 0x7fffffu) | 0x40000000u) - 3.0f;
-}
-// 0x0205cf30: bilinear flow-map texel (signed bytes / 127) around the scaled position.
-Lanes flow(uint32_t S, Lanes position) {
-    const uint32_t T = S + 0x780;
-    vm_write32(T, S + 0x80);                                  // 0x0205d0f0: map base
-    const auto scale = loadLanes(T + 0x10);
-    for (int i = 0; i < 4; ++i) position[i] = (scale[i] * position[i]) - 0.5f;
-    Lanes cell, fraction;
-    for (int i = 0; i < 4; ++i) { cell[i] = std::floor(position[i]); fraction[i] = position[i] - cell[i]; }
-    const int x = int(cell[0]), y = int(cell[1]);
-    const auto field = [&](uint32_t o) { return int32_t(vm_read32(T + o)); };
-    const auto texel = [&](int tx, int ty) {
-        tx = std::max(std::min(tx, field(0x48)), field(0x20));
-        ty = std::max(std::min(ty, field(0x4c)), field(0x24));
-        const uint32_t at = uint32_t((ty * field(4) + tx) * 3) + vm_read32(T);
-        Lanes t;
-        for (int i = 0; i < 3; ++i) t[i] = float(int8_t(vm_read8(at + i))) * 0.007874015718698502f;
-        t[3] = 0.0f * 0.007874015718698502f;
-        return t;
-    };
-    const auto s0 = texel(x, y), s1 = texel(x + field(0x28), y + field(0x2c));
-    const auto s2 = texel(x + field(0x30), y + field(0x34)), s3 = texel(x + field(0x38), y + field(0x3c));
-    const auto a = s0 + (s1 - s0) * fraction[0];
-    const auto b = s2 + (s3 - s2) * fraction[0];
-    return a + (b - a) * fraction[1];
-}
-// 0x0203ff4c: a ⊗ b (vectormath), terms added in the original order.
-Lanes quatMultiply(const Lanes& a, const Lanes& b) {
-    Lanes r = b * a[3];
-    const Lanes px{{b[3], b[2], b[1], b[0]}}, py{{b[2], b[3], b[0], b[1]}}, pz{{b[1], b[0], b[3], b[2]}};
-    const float sx[] = {1, -1, 1, -1}, sy[] = {1, 1, -1, -1}, sz[] = {-1, 1, 1, -1};
-    for (int i = 0; i < 4; ++i) r[i] = std::fma(px[i] * a[0], sx[i], r[i]);
-    for (int i = 0; i < 4; ++i) r[i] = std::fma(py[i] * a[1], sy[i], r[i]);
-    for (int i = 0; i < 4; ++i) r[i] = std::fma(pz[i] * a[2], sz[i], r[i]);
-    return r;
-}
-// 0x02045aa8: q * rsqrt(dot) with one Newton step on the (exact) estimate.
-Lanes quatNormalize(const Lanes& q) {
-    Lanes s;
-    for (int i = 0; i < 4; ++i) s[i] = std::fma(q[i], q[i], 0.0f);
-    const float dot = (s[0] + s[1]) + (s[2] + s[3]);
-    const float estimate = std::bit_cast<float>(cellRsqrtEstimate(std::bit_cast<uint32_t>(dot), true));  // vrsqrtefp
-    const float refined = std::fma(-(std::fma(estimate, estimate * dot, -1.0f)), estimate * 0.5f, estimate);
-    return q * (refined == refined ? refined : estimate);
-}
-// 0x0205d674: truncating float -> half, flushed below 2^-14 and to infinity above 2^15.
-uint16_t half(float value) {
-    const uint32_t x = std::bit_cast<uint32_t>(value), e = (x >> 23) & 0xff;
-    uint32_t h = int32_t(e) > 0x70 ? (((e - 0x70) << 10) & ~0x3ffu) | ((x >> 13) & 0x3ff) : 0;
-    if (int32_t(e) > 0x8e) h = 0x7c00;
-    return uint16_t((h & 0x7fff) | ((x >> 16) & 0x8000));
-}
 // Math module pow (0x93f94, Dinkumware) for x > 0 normal and a small non-negative integer
 // exponent n, the glare level weights' only use: x = m·2^e with m moved into [√½, √2), m^n by
 // binary exponentiation in double precision (skipped when m is 1), then scaled by 2^(n·e)
@@ -2619,6 +2538,7 @@ float vminf(float x, float y) {
     return x < y ? x : y;
 }
 }
+float particleSinCos(float x, int which) { return firmwareSinCos(x, which); }   // ParticleLoop.cpp
 
 namespace {
 // Profiling timers (0x0205c9c8 start, 0x0205c8d4 stop): the system time import is 0 here, so
@@ -2742,72 +2662,48 @@ void RopeSolver::particleUpdate(uint32_t system) {
     // 0x0205d7b0
     timerStart(system + 0x1740);
     vm_write32(system + 0x1888, 0);
-    const uint32_t S = system + 0x100;
-    const float invStep = 1.0f * (1.0f / readFloat(S + 0x8b0));
-    const Lanes inverse{{1.0f * (1.0f / readFloat(S + 0x8b0)), 1.0f * (1.0f / readFloat(S + 0x8b4)),
-                         1.0f * (1.0f / readFloat(S + 0x8b8)), 1.0f * (1.0f / readFloat(S + 0x8bc))}};
-    (void)invStep;
-    uint32_t seeds[3] = {0x98756161u, 0x21324889u, 0x82181158u};
-    const auto sincos = [&](float x, int which) { return firmwareSinCos(x, which); };
-    const uint32_t array = vm_read32(vm_read32(system + 0xa4) + 0x10), count = vm_read32(vm_read32(system + 0xa4) + 0x14);
-    const auto S0 = withW(loadLanes(S), 0.0f), S10 = loadLanes(S + 0x10), S890 = loadLanes(S + 0x890);
-    const auto step = loadLanes(S + 0x8b0), pivot = withW(loadLanes(S + 0x830), 1.0f);
-    const float brownian = readFloat(S + 0x8a4), flowScale = readFloat(S + 0x8a0), spin = readFloat(S + 0x8ac) * 0.01666666753590107f;
-    const auto lower = loadLanes(S + 0x800), upper = loadLanes(S + 0x810);
+    const uint32_t S = system + 0x100, T = S + 0x780;   // T: flow map descriptor
+    const uint32_t store = vm_read32(system + 0xa4), records = vm_read32(store + 0x10), count = vm_read32(store + 0x14);
+    ParticleLoop loop{};
+    const auto lanes = [](float* to, uint32_t from, unsigned n = 4) { for (unsigned i = 0; i < n; ++i) to[i] = readFloat(from + i * 4); };
+    lanes(loop.base, S); loop.base[3] = 0;
+    lanes(loop.drag, S + 0x10); lanes(loop.bias, S + 0x890); lanes(loop.step, S + 0x8b0);
+    lanes(loop.pivot, S + 0x830); loop.pivot[3] = 1;
+    lanes(loop.lower, S + 0x800); lanes(loop.upper, S + 0x810);
+    lanes(loop.toFlow, S + 0x740, 16); lanes(loop.fromFlow, S + 0x700, 16); lanes(loop.swirl, S + 0x840, 16);
+    lanes(loop.mapScale, T + 0x10);
+    for (unsigned i = 0; i < 4; ++i) loop.inverse[i] = 1.0f * (1.0f / loop.step[i]);
+    loop.brownian = readFloat(S + 0x8a4); loop.flowScale = readFloat(S + 0x8a0); loop.spin = readFloat(S + 0x8ac) * 0.01666666753590107f;
+    const auto field = [&](uint32_t offset) { return int32_t(vm_read32(T + offset)); };
+    loop.width = field(4);
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        loop.least[axis] = field(0x20 + axis * 4); loop.most[axis] = field(0x48 + axis * 4);
+        for (unsigned k = 0; k < 3; ++k) loop.neighbour[k][axis] = field(0x28 + k * 8 + axis * 4);
+    }
+    if (loop.width < 1 || loop.least[0] < 0 || loop.least[1] < 0 || loop.most[0] < loop.least[0] || loop.most[1] < loop.least[1] ||
+        int64_t(loop.most[1]) * loop.width + loop.most[0] >= int64_t(particleMapTexels)) throw std::runtime_error("Unadapted original flow map");
+    // One permission check per page here instead of one per access in the loop.
+    const auto region = [](uint32_t address, uint64_t size, bool write) {
+        for (uint64_t at = address, end = at + size; at < end; at = (at | 0xfff) + 1) check(at, size_t(std::min<uint64_t>(end, (at | 0xfff) + 1) - at), write);
+        return vm_base + address;
+    };
+    const uint32_t vertices = vm_read32(system + 0x1700), freeList = vm_read32(system + 0x1310);
+    loop.map = reinterpret_cast<const int8_t*>(region(S + 0x80, particleMapTexels * 3, false));
+    loop.records = region(records, uint64_t(count) * 0x30, true);
+    loop.count = count;
+    loop.output = region(vertices, uint64_t(count) * 0x20, true);
+    loop.freeCount = vm_read32(system + 0x1314);
+    loop.freeList = region(freeList, uint64_t(count) * 4, true);
+    if (loop.freeCount > count) throw std::runtime_error("Original particle free list overflows");
     const unsigned mxcsr = _mm_getcsr();
     _mm_setcsr(mxcsr | 0x8040);   // DAZ | FTZ: VSCR[NJ]
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t p = array + i * 0x30, velocity = p + 0x10, rotation = p + 0x20;
-        if (readFloat(p + 12) == -666.0f) continue;
-        const auto flowField = transform(S + 0x700, withW(flow(S, transform(S + 0x740, withW(loadLanes(p), 1.0f))), 0.0f));
-        Lanes random;
-        random[0] = lcg(seeds[0]); random[1] = lcg(seeds[1]); random[2] = lcg(seeds[2]); random[3] = 0;
-        const auto acceleration = withW(((random * brownian) + S890) + flowField * flowScale, 0.0f);
-        const auto force = S0 + acceleration;
-        const auto position = withW(loadLanes(p), 1.0f);
-        const auto swirl = (pivot + transform(S + 0x840, position - pivot)) - position;
-        auto v = (swirl * inverse) + loadLanes(velocity);
-        storeLanes(velocity, v);
-        v = ((force - S10 * v) * step) + v;
-        storeLanes(velocity, v);
-        const auto moved = (v * step) + loadLanes(p);
-        storeLanes(p, moved);
-        const float age = moved[3], phase = age * 6.2831854820251465f;
-        const Lanes omega{{sincos(phase * 0.3700000047683716f, 0), sincos(phase * 0.17000000178813934f, 1),
-                           sincos(phase * 0.3100000023841858f, 1), 0.0f}};
-        const auto q = loadLanes(rotation) + (quatMultiply(omega, loadLanes(rotation)) * 0.5f) * spin;
-        storeLanes(rotation, q);
-        storeLanes(rotation, quatNormalize(q));
-        bool inside = 0.9999899864196777f > age;
-        if (inside) {
-            Lanes clamped;
-            for (int k = 0; k < 4; ++k) clamped[k] = vminf(vmaxf(moved[k], lower[k]), upper[k]);
-            inside = clamped[0] == moved[0] && clamped[1] == moved[1] && clamped[2] == moved[2];
-        }
-        if (!inside) {
-            // 0x0205bb54: free-list push (sys+0x1310), then mark dead.
-            if (readFloat(p + 12) != -666.0f) {
-                const uint32_t list = vm_read32(system + 0x1310), used = vm_read32(system + 0x1314);
-                vm_write32(list + used * 4, i);
-                vm_write32(system + 0x1314, used + 1);
-                writeFloat(p + 12, -666.0f);
-            }
-            continue;
-        }
-        vm_write32(system + 0x1888, vm_read32(system + 0x1888) + 1);
-        const uint32_t out = vm_read32(system + 0x1700);
-        const float early = age < 0.019999999552965164f ? age : 0.019999999552965164f;
-        float late = age - 0.9399999976158142f;
-        if (!(late >= 0.0f)) late = 0.0f;
-        const float grow = early * 50.0f;
-        storeLanes(out, withW(moved, std::fma(late * -16.66666603088379f, grow, grow)));
-        const auto r = loadLanes(rotation);
-        for (int k = 0; k < 4; ++k) vm_write16(out + 0x10 + k * 2, half(r[k]));
-        for (int k = 0; k < 4; ++k) vm_write16(out + 0x18 + k * 2, half(0.0f));
-        vm_write32(system + 0x1700, out + 0x20);
-        vm_write32(system + 0x16f8, vm_read32(system + 0x16f8) + 1);
-    }
+    runParticleLoop(loop);
     _mm_setcsr(mxcsr);
+    if (loop.any) vm_write32(T, S + 0x80);   // 0x0205d0f0: map base
+    vm_write32(system + 0x1314, loop.freeCount);
+    vm_write32(system + 0x1888, loop.written);
+    vm_write32(system + 0x1700, vertices + loop.written * 0x20);
+    vm_write32(system + 0x16f8, loop.written);
     vm_write32(system + 0x1880, vm_read32(system + 0x16f8));
     timerStop(system + 0x1740);
     // 0x0205c934: flip the double buffer and publish the count; 0x0205c988: counters.

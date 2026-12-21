@@ -66,7 +66,7 @@ int main(int argc, char** argv) try {
     setup.all(model);
     for (const auto& texture : rope.textures()) setup.all(texture.rgba);
     const auto exposure = rope.exposure(1.0f, 1.5f, 0.5f, 2.2f, 1.0f);
-    for (const auto& table : exposure.rgba) setup.all(table);
+    for (const auto& table : *exposure.rgba) setup.all(table);
     setup.all(exposure.noise.rgba);
     const auto glare = rope.glareWeights({hdr.at("GAUSSIANRADR"),hdr.at("GAUSSIANRADG"),hdr.at("GAUSSIANRADB"),0},
         hdr.at("GLARESUMPOW"), hdr.at("GLARELEVEL"));

@@ -34,7 +34,7 @@ endif()
 # build uses no firmware-derived code at all.
 set(MOYOU_CPU_DIRECTORY "" CACHE PATH "Optional: private original CPU translations from lift_rope.py")
 if(MOYOU_CPU_DIRECTORY)
-    add_library(moyou-rope STATIC native/RopeSolver.cpp
+    add_library(moyou-rope STATIC native/RopeSolver.cpp native/ParticleLoop.cpp
         ${MOYOU_CPU_DIRECTORY}/moyou_rope_program.cpp ${MOYOU_CPU_DIRECTORY}/moyou_math_program.cpp)
     target_include_directories(moyou-rope PRIVATE native ${MOYOU_CPU_DIRECTORY})
     target_compile_definitions(moyou-rope PRIVATE MOYOU_ORIGINAL_CPU PPU_NO_INLINE_LOADS PPU_NO_INLINE_STORES)
@@ -42,7 +42,7 @@ if(MOYOU_CPU_DIRECTORY)
     qt_add_executable(moyou-rope-checkpoint native/rope_main.cpp)
     target_link_libraries(moyou-rope-checkpoint PRIVATE moyou-rope Qt6::Gui)
 else()
-    add_library(moyou-rope STATIC native/RopeSolver.cpp)
+    add_library(moyou-rope STATIC native/RopeSolver.cpp native/ParticleLoop.cpp)
     target_include_directories(moyou-rope PRIVATE native)
     target_compile_options(moyou-rope PRIVATE -O2 -ffp-contract=off -fno-fast-math -fwrapv -fno-strict-aliasing -fno-semantic-interposition)
 endif()

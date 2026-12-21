@@ -16,6 +16,7 @@ Kirigami.FormLayout {
     property alias cfg_Glints: glints.checked
     property alias cfg_FrameRate: frameRate.value
     property alias cfg_Sparkles: sparkles.value
+    property alias cfg_PauseCovered: pauseCovered.checked
     property alias formLayout: root
 
     // Show the settings every screen shares (XmbSettings), not this screen's stored copy.
@@ -29,6 +30,7 @@ Kirigami.FormLayout {
         cfg_Cursor = XmbSettings.cursor
         cfg_FrameRate = XmbSettings.frameRate
         cfg_Sparkles = XmbSettings.sparkles
+        cfg_PauseCovered = XmbSettings.pauseCovered
     }
 
     QQC2.ComboBox {
@@ -60,6 +62,11 @@ Kirigami.FormLayout {
         id: cursor
         Kirigami.FormData.label: "Cursor:"
         text: "Moves the sparkles (not on the real console)"
+    }
+    QQC2.CheckBox {
+        id: pauseCovered
+        Kirigami.FormData.label: "Pause:"
+        text: "While a maximized or fullscreen window covers the screen"
     }
     RowLayout {
         Kirigami.FormData.label: "Frame rate:"
