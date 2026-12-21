@@ -1,6 +1,7 @@
 # Builds the installers and attaches them to the release for a v* tag:
 #   ps3-xmb-installer.run  Linux, KDE Plasma 6 (built on Ubuntu 26.04 LTS: its Qt and glibc are
 #                          the minimum the installer needs)
+#   ps3-xmb-*.pkg.tar.zst  Arch Linux package (packaging/aur, built from the tagged commit)
 #   PS3-XMB-Setup.exe      Windows 10/11 x64 (MSYS2 UCRT64 Qt, embeddable Python, Inno Setup)
 name: Installer
 on:
@@ -35,6 +36,30 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ps3-xmb-installer.run
+
+  arch:
+    needs: installer   # two jobs publishing at the same moment could create the release twice
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Build dependencies
+        run: pacman -Syu --noconfirm --needed git cmake ninja qt6-base qt6-declarative python
+      - uses: actions/checkout@v4
+      - name: Build, install and load the package
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) version=${GITHUB_REF_NAME#v} ;;
+            *) version=0.0.0 ;;
+          esac
+          packaging/arch-package.sh "$version" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps3-xmb-arch
+          path: ps3-xmb-*.pkg.tar.zst
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ps3-xmb-*.pkg.tar.zst
 
   windows:
     runs-on: windows-latest
