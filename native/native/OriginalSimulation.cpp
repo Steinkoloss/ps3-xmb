@@ -93,7 +93,7 @@ OriginalSimulation::OriginalSimulation(const QString& shaders, const QString& re
             values[QString(key).remove('_').toLower().toStdString()] = value;
         return values;
     };
-    particles_ = rope_->createParticles(2048);
+    particles_ = rope_->createParticles(2 * 2048);   // room for setAmount(2)
     rope_->particleParameters(particles_,particleMenu("PARTICLES"),particleMenu("PARTICLES_UI"),particleMenu("PARTICLES_SPE"));
     particleLayer_ = rope_->createParticleLayer(particles_);
     constants_.glare = rope_->glareWeights({hdr_.at("GAUSSIANRADR"),hdr_.at("GAUSSIANRADG"),hdr_.at("GAUSSIANRADB"),0},
@@ -184,16 +184,45 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     auto clip = surface_->project(rope_->positions(),matrix);
     Frame frame;
     frame.sheet = std::make_shared<const SurfaceEvaluator::Mesh>(surface_->subdivide(clip));
+    // The firmware's particle frame has no time step: it moves the sparkles by 1/60 s. Run it
+    // once per 1/60 s that passed. Most intervals round to a whole number of frames; what is
+    // left over adds up and is made good a whole frame at a time, so timer jitter never makes
+    // the count alternate.
+    const double due = seconds * 60;
+    auto updates = std::lround(due);
+    particleTime_ += due - double(updates);
+    if (particleTime_ >= 1) { ++updates; --particleTime_; }
+    else if (particleTime_ <= -1 && updates > 0) { --updates; ++particleTime_; }
+    if (nextParticles_.vertices.empty()) updates = std::max(updates,1l);
     // Particles emit from the world-space ribbon: inverse camera projection of the clip-space mesh.
     RopeSolver::Matrix columns;
     std::copy_n(projection.inverted().constData(),16,columns.begin());
-    frame.particles = std::move(nextParticles_.vertices);
-    frame.particleUniforms = std::move(nextParticles_.uniforms);
+    if (updates < 2) {
+        frame.particles = nextParticles_.vertices;
+        frame.particleUniforms = nextParticles_.uniforms;
+    }
     // A minute of clock time moves the eased weight by under 1%.
     if (preset_ == "clock" && pendingHour_ >= 0 && std::abs(pendingHour_ - menuHour_) >= 1.0 / 60) applyMenus(pendingHour_);
     RopeSolver::Matrix particleClip;
     std::copy_n(projection.constData(),16,particleClip.begin());
-    rope_->particleFrame(particles_,particleLayer_,*frame.sheet,128,128,columns,aspect,float(seconds));
+    // Sparkles are thrown off by the sheet's motion, so updates in between see it part way.
+    if (updates > 0 && !particleSheet_) particleSheet_ = frame.sheet;
+    rope_->particleAmount(amount_);
+    for (long update = 1; update <= updates; ++update) {
+        SurfaceEvaluator::Mesh between;
+        if (update < updates) {
+            between = *particleSheet_;
+            const float t = float(update) / float(updates);
+            for (size_t i = 0; i < between.size(); ++i)
+                for (size_t c = 0; c < between[i].size(); ++c) between[i][c] += t * ((*frame.sheet)[i][c] - between[i][c]);
+        }
+        rope_->particleFrame(particles_,particleLayer_,update < updates ? between : *frame.sheet,128,128,columns,aspect,1.0f / 60);
+        if (update == updates - 1) {   // the last update but one is what this frame shows
+            frame.particles = rope_->particleVertices(particles_);
+            frame.particleUniforms = rope_->particleUniforms(particles_);
+        }
+    }
+    if (updates > 0) particleSheet_ = frame.sheet;
     if (pushing) rope_->nudgeParticles(particles_,particleClip,push[0],push[1],push[2],push[3],aspect,0.18f,0.6f);
     // Development: MOYOU_PARTICLE_DUMP=<path> writes the system and layer for comparison
     // with a running console/emulator (overwritten every frame).

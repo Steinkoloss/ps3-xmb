@@ -2,6 +2,7 @@
 #include "Renderer.h"
 #include "RopeSolver.h"
 #include "SurfaceEvaluator.h"
+#include <algorithm>
 #include <optional>
 #include <map>
 
@@ -31,6 +32,8 @@ public:
     // Cursor on the canvas in NDC (x right, y up), or none: its motion pushes the weave slightly
     // and the flakes noticeably (not in the firmware).
     void setPointer(std::optional<std::array<float,2>> pointer) { pointer_ = pointer; }
+    // Number of sparkles, 0 to 2 (1 is the console's; not in the firmware).
+    void setAmount(float amount) { amount_ = std::clamp(amount,0.0f,2.0f); }
     Frame step(double seconds, QSize size);
     const Constants& constants() const { return constants_; }
 private:
@@ -55,5 +58,8 @@ private:
     uint32_t particles_ = 0, particleLayer_ = 0;
     // Drawn with the next update's sheet (the firmware double-buffers particle vertices too).
     struct Particles { std::vector<float> vertices; RopeSolver::ParticleUniforms uniforms; } nextParticles_;
+    std::shared_ptr<const SurfaceEvaluator::Mesh> particleSheet_;   // at the last particle update
+    float amount_ = 1;
+    double particleTime_ = 0;   // 60 Hz frames owed to the particles, within one either way
     Constants constants_;
 };

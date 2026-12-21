@@ -1221,6 +1221,31 @@ uint32_t RopeSolver::createParticleLayer(uint32_t system) {
     return layer;
 }
 
+// Keep all but amount x 2048 slots out of the original free list, and scale the emission to
+// match. At 1 the list is the one a 2048-particle system starts with, so nothing differs.
+void RopeSolver::limitParticles(uint32_t system) {
+    const uint32_t records = vm_read32(system + 0x70), slots = vm_read32(system + 0x74), list = vm_read32(system + 0x1310);
+    const uint32_t used = std::min(slots, uint32_t(std::lround(amount_ * 2048))), withhold = slots - used;
+    uint32_t free = vm_read32(system + 0x1314);
+    while (withheld_.size() > withhold) { vm_write32(list + free++ * 4, withheld_.back()); withheld_.pop_back(); }
+    while (withheld_.size() < withhold && free) withheld_.push_back(vm_read32(list + --free * 4));
+    vm_write32(system + 0x1314, free);
+    if (withheld_.size() < withhold) {   // every slot left is alive: remove evenly spread ones
+        const uint64_t alive = slots - withheld_.size(), excess = withhold - withheld_.size();
+        uint64_t seen = 0;
+        for (uint32_t i = 0; i < slots; ++i) {
+            const uint32_t life = records + i * 0x30 + 0xc;
+            if (readFloat(life) == -666.0f) continue;
+            if ((seen + 1) * excess / alive != seen * excess / alive) { writeFloat(life, -666.0f); withheld_.push_back(i); }
+            ++seen;
+        }
+    }
+    if (amount_ != 1) {
+        const uint32_t live = system + 0x1360 + 0x18, points = vm_read32(live);
+        vm_write32(live, used ? std::max(1u, uint32_t(std::lround(float(points) * amount_))) : 0);
+    }
+}
+
 unsigned RopeSolver::particleFrame(uint32_t system, uint32_t layer, const std::vector<std::array<float, 8>>& grid,
                                    unsigned width, unsigned height, const Matrix& columns, float aspect, float seconds) {
     if (grid.size() != size_t(width) * height) throw std::runtime_error("Invalid particle emission grid");
@@ -1244,6 +1269,7 @@ unsigned RopeSolver::particleFrame(uint32_t system, uint32_t layer, const std::v
     adjust(0x20, first, 0, 100);                                         // specular power
     adjust(0x28, second, 0, 90);                                         // size middle
     adjust(0x27, second, 0, 1);                                          // global alpha
+    limitParticles(system);
     // Grid (0x0202b288): vertices, width, height, matrix columns.
     vm_write32(layer + 0x40, gridData);
     vm_write32(layer + 0x44, width);

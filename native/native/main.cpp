@@ -108,7 +108,10 @@ int main(int argc, char** argv) {
                        {"sequence", "Also save every Nth update as output-NNNNN.png (live scene)", "count", "0"},
                        {"replay", "Development: mesh.f32, particles.bin and noise.bin of a captured console frame to show", "directory"},
                        {"benchmark", "Development: simulate and draw this many frames, print CPU and GPU time per frame", "count"},
-                       {"sparkles", "Sparkle intensity, 0 to 2 (1 is the console's)", "scale", "1"}});
+                       {"sparkles", "Sparkle intensity, 0 to 2 (1 is the console's)", "scale", "1"},
+                       {"sparkle-amount", "Number of sparkles, 0 to 2 (1 is the console's)", "scale", "1"},
+                       {"no-glints", "Leave out the glint pass, the faint glow around the sparkles"},
+                       {"rate", "Development: simulated frames per second for --frames and --benchmark", "fps", "60"}});
     parser.process(application);
     if (!parser.isSet("shaders") || (!parser.isSet("graph") && !parser.isSet("reference"))) parser.showHelp(2);
     ScenePaths paths{parser.value("reference"),parser.value("cpu"),parser.value("spline"),parser.value("preset"),
@@ -133,6 +136,10 @@ int main(int argc, char** argv) {
                 if (!valid || frames > 36000) throw std::runtime_error("Invalid original frame count");
                 OriginalScene scene(parser.value("shaders"),paths.reference,paths.cpu,paths.spline,paths.preset,paths.month,paths.hour);
                 scene.setSparkles(parser.value("sparkles").toFloat());
+                scene.setSparkleAmount(parser.value("sparkle-amount").toFloat());
+                scene.setGlints(!parser.isSet("no-glints"));
+                const double rate = parser.value("rate").toDouble();
+                if (!(rate >= 4 && rate <= 1000)) throw std::runtime_error("Invalid --rate");
                 if (parser.isSet("replay")) {
                     const auto load = [&](const char* name) {
                         const auto bytes = readBytes(QDir(parser.value("replay")).filePath(name));
@@ -183,7 +190,7 @@ int main(int argc, char** argv) {
                     std::clock_t start = 0;
                     for (unsigned i = 0; i < warm + count; ++i) {
                         if (i == warm) { gl.glFinish(); start = std::clock(); }
-                        step(1.0/60);
+                        step(1.0 / rate);
                         if (i >= warm) gl.glBeginQuery(GL_TIME_ELAPSED,queries[i - warm]);
                         scene.render(target.handle(),size);
                         if (i >= warm) gl.glEndQuery(GL_TIME_ELAPSED);
@@ -209,12 +216,12 @@ int main(int argc, char** argv) {
                 for (unsigned i = 0; i < frames; ++i) {
                     if (sweep) {
                         // From frame "first" on, the cursor crosses from (x0,y0) to (x1,y1) in one second.
-                        const float t = (float(i) - (*sweep)[4]) / 60.0f;
+                        const float t = (float(i) - (*sweep)[4]) / float(rate);
                         if (t >= 0 && t <= 1)
                             scene.setPointer(std::array<float,2>{(*sweep)[0] + t * ((*sweep)[2] - (*sweep)[0]),(*sweep)[1] + t * ((*sweep)[3] - (*sweep)[1])});
                         else scene.setPointer(std::nullopt);
                     }
-                    step(1.0/60);
+                    step(1.0 / rate);
                     if (every && (i + 1) % every == 0) {
                         auto name = parser.value("output");
                         name.insert(name.lastIndexOf('.'), QString("-%1").arg(i + 1, 5, 10, QChar('0')));

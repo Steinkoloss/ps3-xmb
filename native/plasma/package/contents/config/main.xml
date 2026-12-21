@@ -29,6 +29,10 @@
       <label>Frames per second, 10-60 (the motion stays real-time)</label>
       <default>60</default>
     </entry>
+    <entry name="SparkleAmount" type="Int">
+      <label>Number of sparkles in percent, 0-200 (100 is the console's)</label>
+      <default>100</default>
+    </entry>
     <entry name="Sparkles" type="Int">
       <label>Sparkle intensity in percent, 0-200 (100 is the console's)</label>
       <default>100</default>
@@ -38,7 +42,7 @@
       <default>auto</default>
     </entry>
     <entry name="Glints" type="Bool">
-      <label>Draw the original glint pass</label>
+      <label>Draw the original glint pass, a faint glow around the sparkles</label>
       <default>true</default>
     </entry>
   </group>

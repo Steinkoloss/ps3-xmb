@@ -97,6 +97,7 @@ public:
     }
     void setAxis(SceneAxis axis) { axis_ = axis; refresh(); }
     void setFrameRate(int rate) { rate_ = rate; }
+    void setSparkleAmount(double amount) { amount_ = float(amount); }
     void fail(const QString& message) {
         std::lock_guard lock(items_);
         for (const auto& [item, state] : subscribers_)
@@ -165,6 +166,7 @@ private:
                 { std::lock_guard lock(canvasMutex_); scene = scene_; }
                 const double fixed = hour_;
                 simulation.setHour(fixed >= 0 ? fixed : LocalClock::hour());
+                simulation.setAmount(amount_);
                 {
                     std::optional<QPointF> pointer;
                     { std::lock_guard lock(items_); for (const auto& [item, state] : subscribers_) if (state.pointer) pointer = state.pointer; }
@@ -212,6 +214,7 @@ private:
     std::atomic<SceneAxis> axis_{SceneAxis::Automatic};
     std::atomic<double> hour_{-1};
     std::atomic<int> rate_{60};
+    std::atomic<float> amount_{1};
 };
 
 namespace {
@@ -393,6 +396,14 @@ void XmbItem::setSparkles(double scale) {
     update();
 }
 
+void XmbItem::setSparkleAmount(double amount) {
+    amount = std::clamp(amount, 0.0, 2.0);
+    if (amount == sparkleAmount_) return;
+    sparkleAmount_ = amount;
+    if (simulator_) simulator_->setSparkleAmount(amount);
+    emit sparkleAmountChanged();
+}
+
 void XmbItem::setSceneAxis(const QString& mode) {
     if (mode == sceneAxis_) return;
     sceneAxis_ = mode;
@@ -517,6 +528,7 @@ void XmbItem::restart() {
     if (hour_ >= 0) simulator_->setHour(hour_);
     simulator_->setAxis(::sceneAxis(sceneAxis_));
     simulator_->setFrameRate(frameRate_);
+    simulator_->setSparkleAmount(sparkleAmount_);
     update();
 }
 

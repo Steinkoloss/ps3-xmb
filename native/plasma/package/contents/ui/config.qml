@@ -15,6 +15,7 @@ Kirigami.FormLayout {
     property alias cfg_Hour: hour.value
     property alias cfg_Glints: glints.checked
     property alias cfg_FrameRate: frameRate.value
+    property alias cfg_SparkleAmount: sparkleAmount.value
     property alias cfg_Sparkles: sparkles.value
     property alias cfg_PauseCovered: pauseCovered.checked
     property alias formLayout: root
@@ -30,6 +31,7 @@ Kirigami.FormLayout {
         cfg_Cursor = XmbSettings.cursor
         cfg_FrameRate = XmbSettings.frameRate
         cfg_Sparkles = XmbSettings.sparkles
+        cfg_SparkleAmount = XmbSettings.sparkleAmount
         cfg_PauseCovered = XmbSettings.pauseCovered
     }
 
@@ -81,6 +83,16 @@ Kirigami.FormLayout {
     RowLayout {
         Kirigami.FormData.label: "Sparkles:"
         QQC2.Slider {
+            id: sparkleAmount
+            from: 0; to: 200; stepSize: 5
+            snapMode: QQC2.Slider.SnapAlways
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 12
+        }
+        QQC2.Label { text: sparkleAmount.value ? sparkleAmount.value + "%" : "off" }
+    }
+    RowLayout {
+        Kirigami.FormData.label: "Sparkle intensity:"
+        QQC2.Slider {
             id: sparkles
             from: 0; to: 200; stepSize: 5
             snapMode: QQC2.Slider.SnapAlways
@@ -91,7 +103,7 @@ Kirigami.FormLayout {
     QQC2.CheckBox {
         id: glints
         Kirigami.FormData.label: "Glints:"
-        text: "Draw the glint pass"
+        text: "Faint glow around the sparkles"
     }
     QQC2.SpinBox {
         id: hour

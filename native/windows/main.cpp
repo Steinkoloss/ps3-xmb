@@ -186,8 +186,9 @@ public:
     // calendar) or hour (0-24, negative follows the clock).
     void setCursorPush(bool on) { cursorPush_ = on; }
     void setTime(int month, double hour) { month_ = month; hour_ = hour; minutes_.invalidate(); update(); }
-    // Frames per second (10-60; the motion stays real-time) and sparkle intensity (1 = original).
+    // Frames per second (10-60; the motion stays real-time) and the sparkles' number and intensity (1 = original).
     void setFrameRate(int rate) { frameRate_ = std::clamp(rate, 10, 60); }
+    void setSparkleAmount(float amount) { sparkleAmount_ = amount; if (scene_) scene_->setSparkleAmount(amount); update(); }
     void setSparkles(float scale) { sparkles_ = scale; if (scene_) scene_->setSparkles(scale); update(); }
 private:
     // Next frame: at the display's refresh rate (vsync paces it) or, below it, on a timer.
@@ -215,6 +216,7 @@ private:
                 data.filePath("cpu"), QString(), "clock", month_ > 0 ? month_ : LocalClock::month(),
                 hour_ >= 0 ? hour_ : hourNow());
             scene_->setSparkles(sparkles_);
+            scene_->setSparkleAmount(sparkleAmount_);
             clock_.start();
         } catch (const std::exception& error) {
             qCritical("Could not start: %s", error.what());
@@ -264,7 +266,7 @@ private:
     QElapsedTimer pace_;
     qint64 due_ = 0;
     int frameRate_ = 60;
-    float sparkles_ = 1;
+    float sparkles_ = 1, sparkleAmount_ = 1;
     qint64 spent_ = 0;
     unsigned counted_ = 0;
     unsigned frames_ = 0;
@@ -544,8 +546,12 @@ int main(int argc, char** argv) {
     sliderAction(&menu, [](int v) { return QString("Frame rate: %1 fps").arg(v); }, 10, 60, 1,
                  std::clamp(options.value("FrameRate", 60).toInt(), 10, 60),
                  [&](int v) { options.setValue("FrameRate", v); wallpaper.setFrameRate(v); });
-    wallpaper.setSparkles(std::clamp(options.value("Sparkles", 100).toInt(), 0, 200) / 100.0f);
+    wallpaper.setSparkleAmount(std::clamp(options.value("SparkleAmount", 100).toInt(), 0, 200) / 100.0f);
     sliderAction(&menu, [](int v) { return v ? QString("Sparkles: %1%").arg(v) : QString("Sparkles: off"); }, 0, 200, 5,
+                 std::clamp(options.value("SparkleAmount", 100).toInt(), 0, 200),
+                 [&](int v) { options.setValue("SparkleAmount", v); wallpaper.setSparkleAmount(v / 100.0f); });
+    wallpaper.setSparkles(std::clamp(options.value("Sparkles", 100).toInt(), 0, 200) / 100.0f);
+    sliderAction(&menu, [](int v) { return v ? QString("Sparkle intensity: %1%").arg(v) : QString("Sparkle intensity: off"); }, 0, 200, 5,
                  std::clamp(options.value("Sparkles", 100).toInt(), 0, 200),
                  [&](int v) { options.setValue("Sparkles", v); wallpaper.setSparkles(v / 100.0f); });
     menu.addSeparator();

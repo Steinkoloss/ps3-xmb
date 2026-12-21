@@ -104,3 +104,12 @@ Finished picture: mean difference 0.03 and 0.08 of an 8-bit step, 99.9% within 2
 RPCS3 shows bloom levels 2-5 one to four frames late (it copies the mip atlas before drawing it);
 the native chain uses the current frame. _Alpha fades the background in after boot and on changes;
 the native renderer draws the settled state.
+
+Time and number (4.93, `OriginalSimulation::step`): the layer frame ignores its time argument and
+moves the particles by the menu's fixed delta time, one 60 Hz frame per call. `step` therefore calls
+it once per 1/60 s that passed, with the emission grid interpolated for the calls in between (a
+particle is thrown off by the grid's motion since the previous call, so a repeated grid emits
+none). The 2048-slot pool is what limits the number of particles: every scene set keeps it about
+99% full after ten seconds. `particleAmount` (not in the firmware) opens or withholds slots and scales
+"emit per frame"; at 1 the free list is the original's. The glint pass adds up to 36/255 around
+the brightest particles, in the console captures as in the port.

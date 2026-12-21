@@ -25,7 +25,7 @@ data from it, then draws the background behind the desktop icons across all moni
 with Windows. It pauses on its own when nobody can see it move: windows cover every screen, the PC
 is locked, or the displays are off. The tray icon has Pause, Pause automatically (behind
 fullscreen apps and games, which is on by default; when a window is maximized; on battery power),
-Frame rate (10-60 fps), Sparkles (off to 200%), Cursor moves the sparkles (off matches the
+Frame rate (10-60 fps), Sparkles (how many, off to 200%), Sparkle intensity, Cursor moves the sparkles (off matches the
 console), a fixed Month colour or Time of day, Start with Windows and Quit. Hovering over the
 icon shows why it is paused. It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012
 on).
@@ -63,7 +63,7 @@ unknown), and screens that touch in the display settings touch in the scene, ali
 nearer edge. The scene's axis runs along the line through the screen centres, snapped to
 exactly horizontal or vertical within 20° (setting "Across screens": Automatic, Always level,
 Exact angle). It follows layout changes live. Settings are shared by all screens
-(`~/.config/ps3-xmb.conf`), including Frame rate (10-60 fps), Sparkles (off to 200%) and Pause
+(`~/.config/ps3-xmb.conf`), including Frame rate (10-60 fps), Sparkles (how many, off to 200%), Sparkle intensity and Pause
 (a screen covered by a maximized or fullscreen window stops drawing; on by default).
 
 ## Development

@@ -57,6 +57,9 @@ public:
     // 8-float vertices): frame logic and emitter, then the PPU update. Returns the live count.
     unsigned particleFrame(uint32_t system, uint32_t layer, const std::vector<std::array<float, 8>>& grid,
                            unsigned width, unsigned height, const Matrix& columns, float aspect, float seconds);
+    // Not in the firmware: scale the number of particles (1 = the console's 2048, at most
+    // capacity / 2048). Fewer takes effect at once; more fill in as they are emitted.
+    void particleAmount(float amount) { amount_ = amount; }
     struct ParticleUniforms {
         Matrix camera{}, lightPack{}, fragmentLightPack{};
         std::map<std::string, Vector> vertex, fragment;
@@ -81,6 +84,7 @@ private:
     void particleUpdate(uint32_t system);
     std::vector<uint8_t> exposureNoise();
     void particleBegin(uint32_t system);
+    void limitParticles(uint32_t system);
 
     void particleCommands(uint32_t system);
     void particleSnapshot(uint32_t system);
@@ -88,4 +92,6 @@ private:
     std::unique_ptr<State> state_;
     std::unique_ptr<ExposureTables> exposureCache_;
     std::array<float, 5> exposureInputs_{};
+    float amount_ = 1;
+    std::vector<uint32_t> withheld_;   // particle slots kept out of the free list
 };

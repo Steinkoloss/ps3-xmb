@@ -33,6 +33,8 @@ class XmbItem : public QQuickFramebufferObject {
     Q_PROPERTY(QString sceneAxis READ sceneAxis WRITE setSceneAxis NOTIFY sceneAxisChanged)
     // The cursor nudging the flakes and the weave (not on the console).
     Q_PROPERTY(bool cursor READ cursor WRITE setCursor NOTIFY cursorChanged)
+    // Number of sparkles: 1 is the console's, 0 none, up to 2.
+    Q_PROPERTY(double sparkleAmount READ sparkleAmount WRITE setSparkleAmount NOTIFY sparkleAmountChanged)
     // Sparkle intensity: 1 is the console's, 0 draws none, up to 2.
     Q_PROPERTY(double sparkles READ sparkles WRITE setSparkles NOTIFY sparklesChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
@@ -59,6 +61,8 @@ public:
     void setCursor(bool enabled);
     void setSceneAxis(const QString& mode);
     void setFrameRate(int rate);
+    double sparkleAmount() const { return sparkleAmount_; }
+    void setSparkleAmount(double amount);
     double sparkles() const { return sparkles_; }
     void setSparkles(double scale);
     QString error() const { return error_; }
@@ -74,6 +78,7 @@ signals:
     void glintsChanged();
     void sceneAxisChanged();
     void cursorChanged();
+    void sparkleAmountChanged();
     void sparklesChanged();
     void errorChanged();
 protected:
@@ -97,7 +102,7 @@ private:
     bool glints_ = true;
     QString sceneAxis_ = QStringLiteral("auto");
     bool cursor_ = true;
-    double sparkles_ = 1;
+    double sparkles_ = 1, sparkleAmount_ = 1;
     int retryDelay_ = 2;
     std::shared_ptr<XmbSimulator> simulator_;
 };

@@ -10,7 +10,7 @@ public:
     // Month 1-12, its fraction blending into the next month (LocalClock.h); hour 0-24, or negative for the preset's fixed hour.
     void setTime(double month, double hour);
     // Firmware draws the glint pass (draw mask bit 1); off hides it.
-    void setGlints(bool enabled) { glints_ = enabled; }
+    void setGlints(bool enabled) { glints_ = enabled; showPasses(); }
     // Sparkle intensity (1 = original brightness, 0 = none, up to 2).
     void setSparkles(float scale) { sparkles_ = scale; if (display_) display_->particleScale(scale); }
     // Part of the simulated canvas this display shows (top-left origin, 0-1): screens of a
@@ -35,7 +35,9 @@ private:
     std::map<QString,float> line_, background_, hdr_;
     double month_ = 0;
     double hour_ = 0;
+    void showPasses() { if (display_) display_->particleMask(glints_ ? passes_ : passes_ & ~2u); }
     bool glints_ = true;
+    unsigned passes_ = 3;   // of the latest frame
     float sparkles_ = 1;
     std::array<QPointF,4> corners_{QPointF(0,0),QPointF(1,0),QPointF(1,1),QPointF(0,1)};
     double aspect_ = 1;
@@ -67,6 +69,8 @@ public:
     // Month colour and time of day (the "clock" preset follows the hour).
     void setTime(double month, double hour) { simulation_.setHour(hour); display_.setTime(month, hour); }
     void setSparkles(float scale) { display_.setSparkles(scale); }
+    void setGlints(bool enabled) { display_.setGlints(enabled); }
+    void setSparkleAmount(float amount) { simulation_.setAmount(amount); }
     // Development: show a captured console frame's sheet, particles and dither noise (32x32 RGBA)
     // instead of the simulated ones.
     void replay(const std::vector<float>& mesh, std::vector<float> particles, std::vector<uint8_t> noise);
