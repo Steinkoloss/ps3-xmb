@@ -13,7 +13,6 @@ Kirigami.FormLayout {
     property string cfg_SceneAxis
     property alias cfg_Cursor: cursor.checked
     property alias cfg_Hour: hour.value
-    property alias cfg_Glints: glints.checked
     property alias cfg_FrameRate: frameRate.value
     property alias cfg_SparkleAmount: sparkleAmount.value
     property alias cfg_Sparkles: sparkles.value
@@ -26,7 +25,6 @@ Kirigami.FormLayout {
         cfg_Preset = XmbSettings.preset
         cfg_Month = XmbSettings.month
         cfg_Hour = XmbSettings.hour
-        cfg_Glints = XmbSettings.glints
         cfg_SceneAxis = XmbSettings.sceneAxis
         cfg_Cursor = XmbSettings.cursor
         cfg_FrameRate = XmbSettings.frameRate
@@ -99,11 +97,6 @@ Kirigami.FormLayout {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 12
         }
         QQC2.Label { text: sparkles.value ? sparkles.value + "%" : "off" }
-    }
-    QQC2.CheckBox {
-        id: glints
-        Kirigami.FormData.label: "Glints:"
-        text: "Faint glow around the sparkles"
     }
     QQC2.SpinBox {
         id: hour

@@ -41,9 +41,5 @@
       <label>Across several screens: auto (level or upright when close), level, or exact (follow the line between screen centres)</label>
       <default>auto</default>
     </entry>
-    <entry name="Glints" type="Bool">
-      <label>Draw the original glint pass, a faint glow around the sparkles</label>
-      <default>true</default>
-    </entry>
   </group>
 </kcfg>

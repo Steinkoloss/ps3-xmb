@@ -26,8 +26,6 @@ class XmbItem : public QQuickFramebufferObject {
     // Frames per second (10-60); the simulation itself stays real-time. One simulation serves
     // every screen, so the last screen to set it decides.
     Q_PROPERTY(int frameRate READ frameRate WRITE setFrameRate NOTIFY frameRateChanged)
-    // Original glint pass (particles_second).
-    Q_PROPERTY(bool glints READ glints WRITE setGlints NOTIFY glintsChanged)
     // Multi-screen scene axis: "auto" (snap to level/upright within 20 degrees), "level" or "exact".
     // One simulation serves every screen, so the last screen to set it decides.
     Q_PROPERTY(QString sceneAxis READ sceneAxis WRITE setSceneAxis NOTIFY sceneAxisChanged)
@@ -54,8 +52,6 @@ public:
     bool running() const { return running_; }
     void setRunning(bool running);
     int frameRate() const { return frameRate_; }
-    bool glints() const { return glints_; }
-    void setGlints(bool enabled);
     QString sceneAxis() const { return sceneAxis_; }
     bool cursor() const { return cursor_; }
     void setCursor(bool enabled);
@@ -75,7 +71,6 @@ signals:
     void timeChanged();
     void runningChanged();
     void frameRateChanged();
-    void glintsChanged();
     void sceneAxisChanged();
     void cursorChanged();
     void sparkleAmountChanged();
@@ -99,7 +94,6 @@ private:
     double hour_ = -1;
     bool running_ = true;
     int frameRate_ = 60;
-    bool glints_ = true;
     QString sceneAxis_ = QStringLiteral("auto");
     bool cursor_ = true;
     double sparkles_ = 1, sparkleAmount_ = 1;

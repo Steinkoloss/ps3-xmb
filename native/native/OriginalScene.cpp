@@ -290,8 +290,7 @@ void OriginalDisplay::show(const OriginalSimulation::Frame& frame, QSize size) {
     display_->particles(frame.particles);
     if (frame.particles.empty()) return;
     const auto& u = frame.particleUniforms;
-    passes_ = u.passes;
-    showPasses();
+    display_->particleMask(u.passes);
     // RSX matrix parameters are rows; vectormath memory is column-major.
     const auto rows = [](const RopeSolver::Matrix& columns) {
         RopeSolver::Matrix out; for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) out[r * 4 + c] = columns[c * 4 + r]; return out; };

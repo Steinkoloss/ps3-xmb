@@ -110,7 +110,6 @@ int main(int argc, char** argv) {
                        {"benchmark", "Development: simulate and draw this many frames, print CPU and GPU time per frame", "count"},
                        {"sparkles", "Sparkle intensity, 0 to 2 (1 is the console's)", "scale", "1"},
                        {"sparkle-amount", "Number of sparkles, 0 to 2 (1 is the console's)", "scale", "1"},
-                       {"no-glints", "Leave out the glint pass, the faint glow around the sparkles"},
                        {"rate", "Development: simulated frames per second for --frames and --benchmark", "fps", "60"}});
     parser.process(application);
     if (!parser.isSet("shaders") || (!parser.isSet("graph") && !parser.isSet("reference"))) parser.showHelp(2);
@@ -137,7 +136,6 @@ int main(int argc, char** argv) {
                 OriginalScene scene(parser.value("shaders"),paths.reference,paths.cpu,paths.spline,paths.preset,paths.month,paths.hour);
                 scene.setSparkles(parser.value("sparkles").toFloat());
                 scene.setSparkleAmount(parser.value("sparkle-amount").toFloat());
-                scene.setGlints(!parser.isSet("no-glints"));
                 const double rate = parser.value("rate").toDouble();
                 if (!(rate >= 4 && rate <= 1000)) throw std::runtime_error("Invalid --rate");
                 if (parser.isSet("replay")) {

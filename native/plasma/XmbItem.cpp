@@ -226,7 +226,6 @@ public:
         if (channel != channel_) { channel_ = std::move(channel); display_.reset(); shown_ = 0; failed_ = false; }
         month_ = item->month();
         hour_ = item->hour();
-        glints_ = item->glints();
         sparkles_ = float(item->sparkles());
         area_ = item->desktopArea();
     }
@@ -290,7 +289,6 @@ private:
             monthShown_ = month; hourShown_ = hour;
             if (frame) shown_ = 0;
         }
-        display_->setGlints(glints_);
         display_->setSparkles(sparkles_);
         if (frame && frame->sheet) {
             // This screen's part of the scene the frame was simulated for.
@@ -320,7 +318,7 @@ private:
     double hour_ = -1;
     double monthShown_ = 0;
     double hourShown_ = 0;
-    bool failed_ = false, glints_ = true;
+    bool failed_ = false;
     float sparkles_ = 1;
     QRectF area_;
     std::array<QPointF,4> corners_{};
@@ -409,13 +407,6 @@ void XmbItem::setSceneAxis(const QString& mode) {
     sceneAxis_ = mode;
     if (simulator_) simulator_->setAxis(::sceneAxis(mode));
     emit sceneAxisChanged();
-}
-
-void XmbItem::setGlints(bool enabled) {
-    if (enabled == glints_) return;
-    glints_ = enabled;
-    emit glintsChanged();
-    update();
 }
 
 void XmbItem::componentComplete() {

@@ -13,7 +13,6 @@ class XmbSettings : public QObject {
     Q_PROPERTY(QString preset READ preset WRITE setPreset NOTIFY changed)
     Q_PROPERTY(int month READ month WRITE setMonth NOTIFY changed)
     Q_PROPERTY(int hour READ hour WRITE setHour NOTIFY changed)
-    Q_PROPERTY(bool glints READ glints WRITE setGlints NOTIFY changed)
     Q_PROPERTY(QString sceneAxis READ sceneAxis WRITE setSceneAxis NOTIFY changed)
     Q_PROPERTY(bool cursor READ cursor WRITE setCursor NOTIFY changed)
     Q_PROPERTY(int frameRate READ frameRate WRITE setFrameRate NOTIFY changed)
@@ -27,7 +26,6 @@ public:
     QString preset() const { return value("Preset", QStringLiteral("clock")).toString(); }
     int month() const { return value("Month", 0).toInt(); }
     int hour() const { return value("Hour", -1).toInt(); }
-    bool glints() const { return value("Glints", true).toBool(); }
     QString sceneAxis() const { return value("SceneAxis", QStringLiteral("auto")).toString(); }
     bool cursor() const { return value("Cursor", true).toBool(); }
     int frameRate() const { return value("FrameRate", 60).toInt(); }
@@ -38,7 +36,6 @@ public:
     void setPreset(const QString& v) { set("Preset", v); }
     void setMonth(int v) { set("Month", v); }
     void setHour(int v) { set("Hour", v); }
-    void setGlints(bool v) { set("Glints", v); }
     void setSceneAxis(const QString& v) { set("SceneAxis", v); }
     void setCursor(bool v) { set("Cursor", v); }
     void setFrameRate(int v) { set("FrameRate", v); }
