@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PS3 XMB wallpaper as a standalone app: one OpenGL window spanning every monitor, placed
 // behind the desktop icons on Windows (the WorkerW layer that Explorer paints the wallpaper
-// in), with a tray icon. On first start it imports the renderer's data from Sony's PS3 system
+// in), with a tray icon and a settings window. On first start it imports the renderer's data from Sony's PS3 system
 // software (downloaded from Sony unless a PS3UPDAT.PUP is given) with the bundled Python.
-//   ps3-xmb [--window] [--import PS3UPDAT.PUP] [--snapshot frame.png]
+//   ps3-xmb [--window] [--settings] [--import PS3UPDAT.PUP] [--snapshot frame.png]
 // It needs OpenGL 4.3 from the graphics driver and says so when the driver has less.
 #include "OriginalScene.h"
+#include "Autostart.h"
 #include "DesktopState.h"
 #include "LocalClock.h"
-#include <QActionGroup>
+#include "SettingsWindow.h"
+#include "UpdateCheck.h"
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCursor>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLocale>
 #include <QLockFile>
 #include <QMenu>
 #include <QMessageBox>
@@ -35,8 +38,6 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScreen>
-#include <QSettings>
-#include <QSlider>
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QSysInfo>
@@ -44,11 +45,9 @@
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
-#include <QWidgetAction>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <memory>
 #ifdef _WIN32
 #include <windows.h>
@@ -67,7 +66,7 @@ void logMessage(QtMsgType, const QMessageLogContext&, const QString& message) {
     QDir().mkpath(dataDirectory());
     QFile log(QDir(dataDirectory()).filePath("ps3-xmb.log"));
     if (log.size() > (1 << 20)) log.remove();
-    const auto line = (QDateTime::currentDateTime().toString(Qt::ISODate) + " " + message + "\n").toUtf8();
+    const auto line = (QDateTime::currentDateTime().toString(Qt::ISODateWithMs) + " " + message + "\n").toUtf8();
     if (log.open(QIODevice::Append | QIODevice::Text)) log.write(line);
     std::fputs(line.constData(), stderr);
 }
@@ -358,50 +357,35 @@ QIcon trayIcon() {
     return QIcon(pixmap);
 }
 
-// A labelled slider inside the tray menu; `changed` gets the value (snapped to `step`).
-QWidgetAction* sliderAction(QMenu* menu, const std::function<QString(int)>& label, int from, int to, int step, int value,
-                            const std::function<void(int)>& changed) {
-    auto* widget = new QWidget;
-    auto* layout = new QVBoxLayout(widget);
-    layout->setContentsMargins(28, 4, 16, 4);
-    layout->setSpacing(2);
-    auto* text = new QLabel(label(value));
-    auto* slider = new QSlider(Qt::Horizontal);
-    slider->setRange(from, to);
-    slider->setSingleStep(step);
-    slider->setPageStep(step * 5);
-    slider->setValue(value);
-    slider->setMinimumWidth(180);
-    layout->addWidget(text);
-    layout->addWidget(slider);
-    QObject::connect(slider, &QSlider::valueChanged, slider, [=](int v) {
-        const int snapped = from + (v - from + step / 2) / step * step;
-        if (snapped != v) { slider->setValue(snapped); return; }
-        text->setText(label(v));
-        changed(v);
-    });
-    auto* action = new QWidgetAction(menu);
-    action->setDefaultWidget(widget);
-    menu->addAction(action);
-    return action;
+#ifdef _WIN32
+std::wstring programPath() { return QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString(); }
+const autostart::Entry& autostartEntry() { static const autostart::Entry entry(L"PS3 XMB"); return entry; }
+bool startsWithWindows() { return autostartEntry().enabled(programPath()); }
+bool setStartWithWindows(bool on) {
+    const bool done = on ? autostartEntry().enable(programPath()) : autostartEntry().disable();
+    const DWORD error = GetLastError();
+    const auto shortcut = QString::fromStdWString(autostartEntry().shortcut());
+    if (done) qInfo("Start with Windows switched %s", on ? "on" : "off");
+    else qWarning("Start with Windows could not be switched %s (%s, error %lu)", on ? "on" : "off", qPrintable(shortcut), error);
+    return done;
 }
 
-void setStartWithWindows(bool enabled) {
-#ifdef _WIN32
-    QSettings run("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", QSettings::NativeFormat);
-    if (enabled) run.setValue("PS3 XMB", "\"" + QDir::toNativeSeparators(QCoreApplication::applicationFilePath()) + "\"");
-    else run.remove("PS3 XMB");
-#else
-    (void)enabled;
-#endif
+// Started at sign-in: leave Explorer alone until its taskbar and icons are up.
+void waitForExplorer() {
+    if (!desktop_state::ExplorerSettled::justStarted()) return;
+    qInfo("Explorer has just started: waiting until it has settled");
+    desktop_state::ExplorerSettled explorer;
+    QElapsedTimer waited;
+    waited.start();
+    bool settled = false;
+    while (!(settled = explorer.poll()) && waited.elapsed() < 60000) {
+        QEventLoop pause;
+        QTimer::singleShot(500, &pause, &QEventLoop::quit);
+        pause.exec();
+    }
+    qInfo("%s after %.1f s", settled ? "Explorer has settled" : "Explorer is still busy, going on anyway", waited.elapsed() / 1e3);
 }
-bool startsWithWindows() {
-#ifdef _WIN32
-    return QSettings("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", QSettings::NativeFormat).contains("PS3 XMB");
-#else
-    return false;
 #endif
-}
 
 // Back to the normal wallpaper when the app ends (Explorer repaints its layer).
 void restoreDesktop() {
@@ -434,22 +418,34 @@ int main(int argc, char** argv) {
     parser.addHelpOption();
     parser.addOptions({{"window", "Show in a normal window instead of behind the desktop icons"},
                        {"import", "Import from this PS3UPDAT.PUP instead of downloading", "file"},
+                       {"settings", "Open the settings window"},
                        {"snapshot", "Testing: save the 300th frame to this PNG file and quit", "file"}});
     parser.process(application);
 
     QLockFile lock(QDir(QDir::tempPath()).filePath("ps3-xmb.lock"));
     if (!lock.tryLock(100)) {   // already running: say so instead of starting a second copy
         qInfo("Already running");
+#ifdef _WIN32
+        // Two autostart entries at sign-in (ours and one made by hand): nobody asked for a message.
+        if (desktop_state::ExplorerSettled::justStarted()) return 0;
+#endif
         QMessageBox::information(nullptr, "PS3 XMB", "PS3 XMB is already running.\n\nIts icon is in the system tray "
-            "(the ^ arrow next to the clock): right-click it to pause or quit.");
+            "(the ^ arrow next to the clock): right-click it for the settings, to pause or to quit.");
         return 0;
     }
 
     if (!imported() || parser.isSet("import")) {
         ImportDialog dialog(parser.value("import"));
         if (dialog.exec() != QDialog::Accepted) return 0;
-        if (!startsWithWindows()) setStartWithWindows(true);   // default on, switch off in the tray
+#ifdef _WIN32
+        if (!startsWithWindows()) setStartWithWindows(true);   // default on, switch off in the settings
+#endif
     }
+#ifdef _WIN32
+    autostartEntry().update(programPath());
+    qInfo("Start with Windows: %s", startsWithWindows() ? "on" : "off");
+    if (!parser.isSet("window") && !parser.isSet("snapshot")) waitForExplorer();
+#endif
 
     // OpenGL 4.3 first: without it the window would stay empty, so say what is missing.
     {
@@ -521,82 +517,73 @@ int main(int argc, char** argv) {
     }
 
     qInfo("Window shown; starting the tray icon");
+    Options options;
+    options.load();
+    const auto apply = [&] {
+        wallpaper.setTime(options.month, options.hour);
+        wallpaper.setSparkleAmount(options.sparkleAmount / 100.0f);
+        wallpaper.setSparkles(options.sparkles / 100.0f);
+        wallpaper.setCursorPush(options.cursor);
+        wallpaper.setFrameRate(options.frameRate);
+    };
+    apply();
+
     QSystemTrayIcon tray(trayIcon());
     QMenu menu;
+    auto* openSettings = menu.addAction("Settings...");
+    menu.setDefaultAction(openSettings);
     auto* pause = menu.addAction("Pause");
     pause->setCheckable(true);
-    // Options, kept between starts (HKCU\Software\PS3 XMB).
-    QSettings options("PS3 XMB", "PS3 XMB");
-    const auto option = [&](QMenu* in, const QString& text, const QString& key, bool fallback) {
-        auto* action = in->addAction(text);
-        action->setCheckable(true);
-        action->setChecked(options.value(key, fallback).toBool());
-        QObject::connect(action, &QAction::toggled, [&options, key](bool on) { options.setValue(key, on); });
-        return action;
-    };
-    auto* autoPause = menu.addMenu("Pause automatically");
-    auto* pauseFullscreen = option(autoPause, "Behind fullscreen apps and games", "PauseFullscreen", true);
-    auto* pauseMaximized = option(autoPause, "When a window is maximized (all screens)", "PauseMaximized", false);
-    auto* pauseBattery = option(autoPause, "On battery power", "PauseBattery", false);
-    autoPause->addSeparator();
-    autoPause->addAction("Always: when windows cover every screen,")->setEnabled(false);
-    autoPause->addAction("the PC is locked or the displays are off")->setEnabled(false);
-    menu.addSeparator();
-    wallpaper.setFrameRate(options.value("FrameRate", 60).toInt());
-    sliderAction(&menu, [](int v) { return QString("Frame rate: %1 fps").arg(v); }, 10, 60, 1,
-                 std::clamp(options.value("FrameRate", 60).toInt(), 10, 60),
-                 [&](int v) { options.setValue("FrameRate", v); wallpaper.setFrameRate(v); });
-    wallpaper.setSparkleAmount(std::clamp(options.value("SparkleAmount", 100).toInt(), 0, 200) / 100.0f);
-    sliderAction(&menu, [](int v) { return v ? QString("Sparkles: %1%").arg(v) : QString("Sparkles: off"); }, 0, 200, 5,
-                 std::clamp(options.value("SparkleAmount", 100).toInt(), 0, 200),
-                 [&](int v) { options.setValue("SparkleAmount", v); wallpaper.setSparkleAmount(v / 100.0f); });
-    wallpaper.setSparkles(std::clamp(options.value("Sparkles", 100).toInt(), 0, 200) / 100.0f);
-    sliderAction(&menu, [](int v) { return v ? QString("Sparkle intensity: %1%").arg(v) : QString("Sparkle intensity: off"); }, 0, 200, 5,
-                 std::clamp(options.value("Sparkles", 100).toInt(), 0, 200),
-                 [&](int v) { options.setValue("Sparkles", v); wallpaper.setSparkles(v / 100.0f); });
-    menu.addSeparator();
-    auto* cursor = menu.addAction("Cursor moves the sparkles");
-    cursor->setCheckable(true);
-    cursor->setChecked(options.value("Cursor", true).toBool());
-    wallpaper.setCursorPush(cursor->isChecked());
-    QObject::connect(cursor, &QAction::toggled, [&](bool on) { options.setValue("Cursor", on); wallpaper.setCursorPush(on); });
-    auto* monthMenu = menu.addMenu("Month colour");
-    auto* hourMenu = menu.addMenu("Time of day");
-    auto* months = new QActionGroup(monthMenu);
-    auto* hours = new QActionGroup(hourMenu);
-    const auto applyTime = [&] { wallpaper.setTime(options.value("Month", 0).toInt(), options.value("Hour", -1.0).toDouble()); };
-    for (int m = 0; m <= 12; ++m) {
-        auto* action = monthMenu->addAction(m ? QLocale().standaloneMonthName(m) : QString("Follow the calendar"));
-        action->setCheckable(true);
-        action->setChecked(options.value("Month", 0).toInt() == m);
-        months->addAction(action);
-        QObject::connect(action, &QAction::triggered, [&, m] { options.setValue("Month", m); applyTime(); });
-        if (!m) monthMenu->addSeparator();
-    }
-    const std::pair<const char*, double> times[] = {{"Follow the clock", -1}, {"Night (0:00)", 0}, {"Dawn (6:00)", 6},
-        {"Morning (9:00)", 9}, {"Day (12:00)", 12}, {"Afternoon (15:00)", 15}, {"Dusk (18:00)", 18}, {"Evening (21:00)", 21}};
-    for (const auto& [label, hour] : times) {
-        auto* action = hourMenu->addAction(label);
-        action->setCheckable(true);
-        action->setChecked(options.value("Hour", -1.0).toDouble() == hour);
-        hours->addAction(action);
-        QObject::connect(action, &QAction::triggered, [&, hour] { options.setValue("Hour", hour); applyTime(); });
-        if (hour < 0) hourMenu->addSeparator();
-    }
-    applyTime();
-    auto* autostart = menu.addAction("Start with Windows");
-    autostart->setCheckable(true);
-    autostart->setChecked(startsWithWindows());
+    auto* download = menu.addAction(QString());   // shown once there is a newer version
+    download->setVisible(false);
     menu.addSeparator();
     auto* quit = menu.addAction("Quit");
     tray.setContextMenu(&menu);
     tray.setToolTip("PS3 XMB");
     tray.show();
-    if (parser.value("snapshot").isEmpty())
-        tray.showMessage("PS3 XMB", "The PS3 background is running. Right-click this icon to pause or quit.",
+    const bool testing = parser.isSet("snapshot");
+    if (!testing)
+        tray.showMessage("PS3 XMB", "The PS3 background is running. Right-click this icon for the settings, to pause or to quit.",
                          QSystemTrayIcon::Information, 6000);
-    QObject::connect(autostart, &QAction::toggled, [](bool on) { setStartWithWindows(on); });
     QObject::connect(quit, &QAction::triggered, &application, &QApplication::quit);
+
+    UpdateCheck updates(PS3_XMB_VERSION);
+    SettingsWindow* settings = nullptr;
+    bool updateMessage = false;   // the last tray message was about an update: a click opens the download page
+    const auto openDownload = [] { QDesktopServices::openUrl(QUrl(releasesPage)); };
+    const auto checkForUpdates = [&] {
+        settings->showUpdateStatus("Checking...", true);
+        updates.start([&](const UpdateCheck::Result& result) {
+            const QString current = "Version " PS3_XMB_VERSION;
+            if (!result.error.isEmpty()) {
+                qWarning("Update check failed: %s", qPrintable(result.error));
+                settings->showUpdateStatus(current + ". Could not reach GitHub.", false);
+                return;
+            }
+            options.setLastUpdateCheck(QDateTime::currentDateTimeUtc());
+            if (!result.version) { settings->showUpdateStatus(current + " is the newest.", false); return; }
+            const QString version = *result.version;
+            settings->showUpdateStatus(QString("%1. <a href=\"%2\">Download %3</a>").arg(current, releasesPage, version.toHtmlEscaped()), false);
+            download->setText("Download version " + version + "...");
+            download->setVisible(true);
+            if (options.announcedVersion() == version || settings->isVisible()) return;   // tell once
+            qInfo("Version %s is available", qPrintable(version));
+            options.setAnnouncedVersion(version);
+            updateMessage = true;
+            tray.showMessage("PS3 XMB " + version + " is available", "Click here to open the download page.", QSystemTrayIcon::Information, 10000);
+        });
+    };
+    QObject::connect(download, &QAction::triggered, openDownload);
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, [&] { if (updateMessage) openDownload(); });
+    // Once a day, first a minute after the start; hourly again while GitHub can't be reached.
+    QTimer updateTimer;
+    QObject::connect(&updateTimer, &QTimer::timeout, [&] {
+        updateTimer.start(3600 * 1000);
+        const auto last = options.lastUpdateCheck();
+        if (options.checkUpdates && (!last.isValid() || last.secsTo(QDateTime::currentDateTimeUtc()) >= 24 * 3600)) checkForUpdates();
+    });
+    if (!testing) updateTimer.start(60 * 1000);
+
     // Paused by hand, or automatically while nobody would see it move. --snapshot (testing) only
     // logs what would pause it.
     QTimer watch;
@@ -612,12 +599,11 @@ int main(int argc, char** argv) {
         if (pause->isChecked()) reason = "paused by hand";
         else if (desktop_state::sessionLocked()) reason = "PC locked";
         else if (desktop_state::displaysOff()) reason = "displays off";
-        else if (pauseBattery->isChecked() && desktop_state::onBattery()) reason = "on battery power";
-        else if (pauseFullscreen->isChecked() && fullscreenAppInFront(wallpaper.winId())) reason = "fullscreen app in front";
+        else if (options.pauseBattery && desktop_state::onBattery()) reason = "on battery power";
+        else if (options.pauseFullscreen && fullscreenAppInFront(wallpaper.winId())) reason = "fullscreen app in front";
         else if (covered.screens && covered.covered == covered.screens) reason = "windows cover every screen";
-        else if (pauseMaximized->isChecked() && covered.covered) reason = "a window covers a screen";
+        else if (options.pauseMaximized && covered.covered) reason = "a window covers a screen";
 #else
-        (void)pauseFullscreen; (void)pauseMaximized; (void)pauseBattery;
         if (pause->isChecked()) reason = "paused by hand";
 #endif
         if (reason == pauseReason) return;
@@ -625,13 +611,26 @@ int main(int argc, char** argv) {
         if (reason.isEmpty()) qInfo("Running");
         else qInfo("Paused: %s", qPrintable(reason));
         tray.setToolTip(reason.isEmpty() ? QString("PS3 XMB") : QString("PS3 XMB (paused: %1)").arg(reason));
-        if (parser.value("snapshot").isEmpty()) wallpaper.setPaused(!reason.isEmpty());
+        if (!testing) wallpaper.setPaused(!reason.isEmpty());
     };
     QObject::connect(&watch, &QTimer::timeout, follow);
-    for (auto* action : {pause, pauseFullscreen, pauseMaximized, pauseBattery})
-        QObject::connect(action, &QAction::toggled, follow);
+    QObject::connect(pause, &QAction::toggled, follow);
     watch.start(500);
     follow();
+
+    SettingsWindow::Actions actions{[&] { apply(); follow(); }, {}, {}, checkForUpdates};
+#ifdef _WIN32
+    actions.startsWithWindows = startsWithWindows;
+    actions.setStartWithWindows = setStartWithWindows;
+#endif
+    SettingsWindow settingsWindow(options, actions, PS3_XMB_VERSION);
+    settingsWindow.setWindowIcon(trayIcon());
+    settings = &settingsWindow;
+    QObject::connect(openSettings, &QAction::triggered, [&] { settingsWindow.open(); });
+    QObject::connect(&tray, &QSystemTrayIcon::activated, [&](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::DoubleClick) settingsWindow.open();
+    });
+    if (parser.isSet("settings")) settingsWindow.open();
 
     QObject::connect(&application, &QGuiApplication::lastWindowClosed, [] { qInfo("Last window closed"); });
     const int result = application.exec();

@@ -79,7 +79,7 @@ jobs:
         run: |
           cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target ps3-xmb
-          g++ -std=c++17 -O2 -Wall -Wextra -static -I native/windows native/dev/desktop_state_check.cpp -ldwmapi -o build/desktop_state_check.exe
+          g++ -std=c++17 -O2 -Wall -Wextra -static -I native/windows native/dev/desktop_state_check.cpp -ldwmapi -lole32 -luuid -o build/desktop_state_check.exe
       - name: Deploy
         run: |
           mkdir -p dist/tools

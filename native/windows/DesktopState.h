@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // What the Windows desktop is doing, for pausing the wallpaper when nobody can see it:
-// screens covered by windows, a locked session, displays switched off, battery power.
+// screens covered by windows, a locked session, displays switched off, battery power. And
+// whether Explorer has finished starting after sign-in, for when to go behind the icons.
 // Plain Win32 (no Qt) so dev/desktop_state_check.cpp can test it under MinGW and Wine.
 #pragma once
 #ifdef _WIN32
@@ -119,6 +120,63 @@ inline void watchDisplays() {
     HWND window = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0, nullptr, nullptr, type.hInstance, nullptr);
     if (window) RegisterPowerSettingNotification(window, &consoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
 }
+
+// The window that holds the desktop icons: in Progman, or in a WorkerW once a wallpaper app split them.
+inline HWND iconView() {
+    HWND view = nullptr;
+    EnumWindows([](HWND top, LPARAM result) -> BOOL {
+        HWND found = FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (found) *reinterpret_cast<HWND*>(result) = found;
+        return !found;
+    }, reinterpret_cast<LPARAM>(&view));
+    return view;
+}
+
+// Seconds since Explorer (the process that owns the desktop) started, and its CPU time so far.
+struct ExplorerTimes { bool known = false; double age = 0, cpu = 0; };
+inline ExplorerTimes explorerTimes() {
+    DWORD id = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &id);
+    HANDLE process = id ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id) : nullptr;
+    if (!process) return {};
+    FILETIME created{}, ended{}, kernel{}, user{}, now{};
+    const bool known = GetProcessTimes(process, &created, &ended, &kernel, &user);
+    CloseHandle(process);
+    GetSystemTimeAsFileTime(&now);
+    const auto seconds = [](const FILETIME& t) { return ((ULONGLONG(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7; };
+    return {known, seconds(now) - seconds(created), seconds(kernel) + seconds(user)};
+}
+
+// Right after sign-in Explorer is busy loading the taskbar and icons. A child window put into its
+// desktop then ties the two threads together: attaching took up to 17 s and froze the icons and
+// the sign-in animation (issue #2). Poll this twice a second and go on once it returns true:
+// at once when Explorer has been up for a while, otherwise when it is 12 s old (the reporter's
+// PC was fine with 10-15 s), shows its taskbar and icons, and has been quiet for two seconds.
+// A setup without a taskbar or icons (Wine, kiosks) is waited for until 30 s.
+class ExplorerSettled {
+public:
+    static constexpr double startsWithin = 120, youngest = 12, complete = 30;
+    static bool justStarted() {
+        const auto now = explorerTimes();
+        return now.known ? now.age < startsWithin : !GetShellWindow();
+    }
+    bool poll() {
+        const auto now = explorerTimes();
+        if (!now.known) return GetShellWindow() != nullptr;   // someone else's Explorer: nothing to go by
+        if (now.age >= startsWithin) return true;
+        HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+        const bool there = (taskbar && iconView()) || now.age >= complete;
+        const bool answers = there && (!taskbar || answer(taskbar)) && answer(GetShellWindow());
+        const bool idle = now.age > last_.age && now.cpu - last_.cpu < 0.1 * (now.age - last_.age);   // a tenth of a core
+        quiet_ = last_.known && answers && idle ? quiet_ + 1 : 0;
+        last_ = now;
+        return now.age >= youngest && quiet_ >= 4;
+    }
+private:
+    static bool answer(HWND window) { return SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 100, nullptr) != 0; }
+    ExplorerTimes last_;
+    int quiet_ = 0;
+};
 
 }  // namespace desktop_state
 #endif

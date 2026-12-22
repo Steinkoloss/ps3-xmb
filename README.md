@@ -23,12 +23,16 @@ the installer isn't code-signed: click **More info**, then **Run anyway**. On fi
 asks to download Sony's PS3 system software (about 200 MB, from Sony) and takes the renderer's
 data from it, then draws the background behind the desktop icons across all monitors and starts
 with Windows. It pauses on its own when nobody can see it move: windows cover every screen, the PC
-is locked, or the displays are off. The tray icon has Pause, Pause automatically (behind
-fullscreen apps and games, which is on by default; when a window is maximized; on battery power),
-Frame rate (10-60 fps), Sparkles (how many, off to 200%), Sparkle intensity, Cursor moves the sparkles (off matches the
-console), a fixed Month colour or Time of day, Start with Windows and Quit. Hovering over the
-icon shows why it is paused. It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012
-on).
+is locked, or the displays are off. Hovering over the tray icon shows why it is paused.
+
+Double-click the tray icon (or right-click it and choose Settings) for month colour, time of day,
+sparkles (how many, and how bright), whether the cursor moves them (off matches the console), frame
+rate (10-60 fps), when to pause (behind fullscreen apps and games, which is on by default; when a
+window is maximized; on battery power) and Start with Windows. Once a day the app asks GitHub
+whether there is a newer version and tells you; that can be switched off there too. After signing in,
+the background appears once Windows has finished loading the desktop (after 12 seconds at the
+earliest, about a minute at the latest).
+It needs a graphics driver with OpenGL 4.3 (any GPU from about 2012 on).
 
 It runs on its own and can't be added to Wallpaper Engine, which stopped running programs as
 wallpapers in version 2.9 (December 2026).

@@ -84,12 +84,22 @@ if(Qt6Quick_FOUND)
 endif()
 
 # Standalone app (Windows: behind the desktop icons; elsewhere: a plain window); see windows/.
-find_package(Qt6 6.9 COMPONENTS Widgets)
-if(Qt6Widgets_FOUND)
-    qt_add_executable(ps3-xmb WIN32 windows/main.cpp windows/DesktopState.h)
-    target_link_libraries(ps3-xmb PRIVATE moyou-scene Qt6::Widgets)
+find_package(Qt6 6.9 COMPONENTS Widgets Network)
+if(Qt6Widgets_FOUND AND Qt6Network_FOUND)
+    qt_add_executable(ps3-xmb WIN32 windows/main.cpp windows/Autostart.h windows/DesktopState.h
+        windows/SettingsWindow.h windows/UpdateCheck.h)
+    target_link_libraries(ps3-xmb PRIVATE moyou-scene Qt6::Widgets Qt6::Network)
     if(WIN32)
-        target_link_libraries(ps3-xmb PRIVATE dwmapi winmm)
+        target_link_libraries(ps3-xmb PRIVATE dwmapi winmm ole32 shell32 uuid)
     endif()
+    # The version for the update check: the Plasma package's, so there is one place to change.
+    file(READ plasma/package/metadata.json metadata)
+    string(JSON version GET "${metadata}" KPlugin Version)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS plasma/package/metadata.json)
+    target_compile_definitions(ps3-xmb PRIVATE PS3_XMB_VERSION="${version}")
+    # Settings window and update check; run by tests/test_settings.py.
+    qt_add_executable(moyou-settings-test windows/settings_test.cpp)
+    target_link_libraries(moyou-settings-test PRIVATE Qt6::Widgets Qt6::Network)
+    target_compile_options(moyou-settings-test PRIVATE ${MOYOU_WARNINGS})
     target_compile_options(ps3-xmb PRIVATE ${MOYOU_WARNINGS})
 endif()
