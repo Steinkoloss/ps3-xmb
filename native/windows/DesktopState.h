@@ -147,9 +147,9 @@ inline ExplorerTimes explorerTimes() {
     return {known, seconds(now) - seconds(created), seconds(kernel) + seconds(user)};
 }
 
-// Right after sign-in Explorer is busy loading the taskbar and icons. A child window put into its
-// desktop then ties the two threads together: attaching took up to 17 s and froze the icons and
-// the sign-in animation (issue #2). Poll this twice a second and go on once it returns true:
+// Right after sign-in Explorer is busy loading the taskbar and icons. Starting then took up to 17 s
+// for compiling the shaders and attaching to its desktop together (attaching ties the two threads
+// to each other), and froze the icons and the sign-in animation meanwhile (issue #2). Poll this twice a second and go on once it returns true:
 // at once when Explorer has been up for a while, otherwise when it is 12 s old (the reporter's
 // PC was fine with 10-15 s), shows its taskbar and icons, and has been quiet for two seconds.
 // A setup without a taskbar or icons (Wine, kiosks) is waited for until 30 s.

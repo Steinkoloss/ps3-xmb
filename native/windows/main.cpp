@@ -210,12 +210,15 @@ private:
     bool exposed_ = false;
     void initializeGL() override {
         try {
+            QElapsedTimer work;
+            work.start();
             const QDir data(data_);
             scene_ = std::make_unique<OriginalScene>(data.filePath("shaders"), data.filePath("reference"),
                 data.filePath("cpu"), QString(), "clock", month_ > 0 ? month_ : LocalClock::month(),
                 hour_ >= 0 ? hour_ : hourNow());
             scene_->setSparkles(sparkles_);
             scene_->setSparkleAmount(sparkleAmount_);
+            qInfo("Renderer ready after %.1f s", work.elapsed() / 1e3);   // files and shader compilation
             clock_.start();
         } catch (const std::exception& error) {
             qCritical("Could not start: %s", error.what());
