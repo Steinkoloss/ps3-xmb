@@ -97,7 +97,8 @@ void OriginalDisplay::build() {
     // 64x32, with texture v running up the screen like the composition's quad.
     bg["width"] = 64; bg["height"] = 32; bg["format"] = "rgba16f"; bg["bottomUp"] = true;
     // Folds of the sheet add up (ONE/ONE); the encode table splits the value over red and green.
-    QJsonObject sheet = {{"name","ribbon"},{"geometry","sheet"},{"blend","add"},
+    // The composition reads nothing but those two.
+    QJsonObject sheet = {{"name","ribbon"},{"geometry","sheet"},{"blend","add"},{"format","rg8"},
         {"vertex",QString("lines/lib/moyou/lines%1.vpo").arg(int(line.at("SHADER")))},
         {"fragment",QString("lines/lib/moyou/lines%1.fpo").arg(int(line.at("SHADER")))},
         {"uniforms",QJsonObject{{"_Spacing",QJsonArray{line.at("SPACING")}},{"_Thinness",QJsonArray{line.at("THINNESS")}},
@@ -148,6 +149,8 @@ void OriginalDisplay::build() {
                 {"vertex","lines/lib/glutils/Gaussian.vpo"},{"fragment","lines/lib/glutils/Gaussian.fpo"},
                 {"uniforms",uniforms},{"textures",QJsonObject{{"0",texture}}},
                 {"width",int(128u >> level)},{"height",int(64u >> level)},{"format","rgba16f"}};
+            // Each direction's six sizes are the mipmap levels of one texture.
+            if (level) { blur["levelOf"] = axis == 0 ? "glare-x-0" : "glare-y-0"; blur["level"] = int(level); }
             passes.append(blur);
         }
     }
@@ -168,6 +171,8 @@ void OriginalDisplay::build() {
     // Glare and particles blend straight into the 8-bit framebuffer, as the console's do: a
     // dither value above the glare clamps to 0 instead of darkening the picture.
     final["windowBottomUp"] = true;
+    // The glare source was the last to read the picture's alpha; from here on it is opaque.
+    final["opaque"] = true;
     final["uniforms"] = finalUniforms; final["into"] = "composition"; final["blend"] = "add";
     passes.append(final);
     // The particle layer draws after the lines layer's glare and tone stage: it has its own

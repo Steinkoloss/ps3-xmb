@@ -177,10 +177,17 @@ public:
     void setPaused(bool paused) {
         if (paused == paused_) return;
         paused_ = paused;
-        if (paused_) frameTimer_.stop();
+        if (paused_) { frameTimer_.stop(); releaseTargets(); }
         else { clock_.restart(); due_ = pace_.nsecsElapsed(); update(); }
     }
     bool paused() const { return paused_; }
+    // The window keeps its last picture; what it was drawn with goes back while nothing moves.
+    void releaseTargets() {
+        if (!scene_ || !isValid()) return;
+        makeCurrent();
+        scene_->releaseTargets();
+        doneCurrent();
+    }
     // The cursor nudging the flakes (not on the console) and a fixed month (1-12, 0 follows the
     // calendar) or hour (0-24, negative follows the clock).
     void setCursorPush(bool on) { cursorPush_ = on; }
@@ -262,6 +269,7 @@ private:
             return;
         }
         if (!paused_) scheduleFrame();
+        else scene_->releaseTargets();
     }
     QString data_, snapshot_;
     QTimer frameTimer_;

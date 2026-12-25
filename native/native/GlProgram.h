@@ -15,9 +15,10 @@ public:
     // windowBottomUp: window positions (WPOS) count from the bottom of the target.
     // areaSampled: texture 0 is averaged over the pixel's footprint. The console reduces its bloom
     // source with 16x anisotropic filtering, which comes to that; drivers' own filters vary.
+    // opaque: the program writes alpha 1.
     GlProgram(QOpenGLFunctions_4_3_Core& gl, const QString& directory,
               const QJsonObject& manifest, const QString& vertex, const QString& fragment,
-              bool alphaGreaterZero = false, bool windowBottomUp = false, bool areaSampled = false);
+              bool alphaGreaterZero = false, bool windowBottomUp = false, bool areaSampled = false, bool opaque = false);
     ~GlProgram();
     GlProgram(const GlProgram&) = delete;
     GlProgram& operator=(const GlProgram&) = delete;

@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
                         if (i == warm) { gl.glFinish(); start = std::clock(); }
                         step(1.0 / rate);
                         if (i >= warm) gl.glBeginQuery(GL_TIME_ELAPSED,queries[i - warm]);
-                        scene.render(target.handle(),size);
+                        scene.render(target.handle(),size,target.texture());
                         if (i >= warm) gl.glEndQuery(GL_TIME_ELAPSED);
                         gl.glFlush();
                     }

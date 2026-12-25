@@ -1,6 +1,5 @@
 #pragma once
 #include <QQuickFramebufferObject>
-#include <QTimer>
 #include <QtQml/qqmlregistration.h>
 #include <memory>
 #include <mutex>
@@ -66,6 +65,7 @@ public:
     std::shared_ptr<XmbChannel> channel() const;
     QRectF desktopArea() const;   // physical (mm); read by the scene-graph renderer
     Q_INVOKABLE void fail(const QString& message);
+    void frameReady();   // the simulation finished a frame (GUI thread)
 signals:
     void sourceChanged();
     void timeChanged();
@@ -77,6 +77,7 @@ signals:
     void sparklesChanged();
     void errorChanged();
 protected:
+    QSGNode* updatePaintNode(QSGNode* old, UpdatePaintNodeData* data) override;
     void componentComplete() override;
     void geometryChange(const QRectF& next, const QRectF& previous) override;
     void itemChange(ItemChange change, const ItemChangeData& data) override;
@@ -85,7 +86,6 @@ private:
     void areaChanged();
     void samplePointer();
     void trackPointer();
-    QTimer pointerTimer_;
     mutable std::mutex areaMutex_;
     QRectF area_;
     std::vector<QMetaObject::Connection> layoutConnections_, screenConnections_;

@@ -13,6 +13,7 @@
 #include <QOpenGLFunctions>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
+#include <QSGSimpleTextureNode>
 #include <QScreen>
 #include <QGuiApplication>
 #include <QStandardPaths>
@@ -135,7 +136,7 @@ private:
     void updateItems() {
         std::lock_guard lock(items_);
         for (const auto& [item, state] : subscribers_)   // a paused screen keeps its last frame
-            if (state.running) QMetaObject::invokeMethod(item,&QQuickItem::update,Qt::QueuedConnection);
+            if (state.running) QMetaObject::invokeMethod(item,&XmbItem::frameReady,Qt::QueuedConnection);
     }
     void run(const QString& cpu, const QString& spline) {
         try {
@@ -228,6 +229,7 @@ public:
         hour_ = item->hour();
         sparkles_ = float(item->sparkles());
         area_ = item->desktopArea();
+        running_ = item->running();
     }
     QOpenGLFramebufferObject* createFramebufferObject(const QSize& size) override {
         QOpenGLFramebufferObjectFormat format;
@@ -247,13 +249,8 @@ public:
         }
         framebufferObject()->bind();
         if (!drawn) { gl.glClearColor(0,0,0,1); gl.glClear(GL_COLOR_BUFFER_BIT); }
-        else {
-            // The original display leaves alpha at zero; the desktop needs an opaque surface.
-            gl.glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_TRUE);
-            gl.glClearColor(0,0,0,1);
-            gl.glClear(GL_COLOR_BUFFER_BIT);
-            gl.glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-        }
+        // A covered screen keeps its picture (this framebuffer) and gives the rest back.
+        if (!running_ && display_) display_->releaseTargets();
         // Development: touching $XDG_RUNTIME_DIR/ps3-xmb-dump saves each screen's next frame there.
         if (drawn) {
             const QDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR","/tmp"));
@@ -308,7 +305,7 @@ private:
             shown_ = id;
         }
         else if (!shown_) return false;
-        display_->render(framebufferObject()->handle(),size);
+        display_->render(framebufferObject()->handle(),size,framebufferObject()->texture());
         return true;
     }
     std::shared_ptr<XmbChannel> channel_;
@@ -318,7 +315,7 @@ private:
     double hour_ = -1;
     double monthShown_ = 0;
     double hourShown_ = 0;
-    bool failed_ = false;
+    bool failed_ = false, running_ = true;
     float sparkles_ = 1;
     QRectF area_;
     std::array<QPointF,4> corners_{};
@@ -326,10 +323,6 @@ private:
 }
 
 XmbItem::XmbItem(QQuickItem* parent) : QQuickFramebufferObject(parent) {
-    // The cursor pushes the scene: sample it every frame while it is over this screen.
-    pointerTimer_.setInterval(16);
-    connect(&pointerTimer_,&QTimer::timeout,this,[this] { samplePointer(); });
-    trackPointer();
     // The scene graph shows this framebuffer's first row at the top; the original passes render
     // with OpenGL's bottom-up rows (as the preview's captures read them), so mirror it.
     setMirrorVertically(true);
@@ -337,6 +330,17 @@ XmbItem::XmbItem(QQuickItem* parent) : QQuickFramebufferObject(parent) {
 XmbItem::~XmbItem() { if (simulator_) simulator_->unsubscribe(this); }
 
 QQuickFramebufferObject::Renderer* XmbItem::createRenderer() const { return new XmbRenderer; }
+
+// The picture is opaque, so the scene graph need not blend it over what is behind.
+QSGNode* XmbItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData* data) {
+    auto* node = QQuickFramebufferObject::updatePaintNode(old,data);
+    if (auto* picture = dynamic_cast<QSGSimpleTextureNode*>(node); picture && picture->opaqueMaterial() &&
+            picture->opaqueMaterial()->flags().testFlag(QSGMaterial::Blending)) {
+        picture->opaqueMaterial()->setFlag(QSGMaterial::Blending,false);
+        picture->markDirty(QSGNode::DirtyMaterial);
+    }
+    return node;
+}
 
 std::shared_ptr<XmbChannel> XmbItem::channel() const { return simulator_ ? simulator_->channel() : nullptr; }
 
@@ -362,6 +366,7 @@ void XmbItem::setRunning(bool running) {
     running_ = running;
     if (simulator_) simulator_->setRunning(this, running);
     trackPointer();
+    if (!running) update();   // one more frame, after which the renderer frees its targets
     emit runningChanged();
 }
 
@@ -372,10 +377,14 @@ void XmbItem::setCursor(bool enabled) {
     emit cursorChanged();
 }
 
+// The cursor pushes the scene: sampled once a frame while it is over this screen.
+void XmbItem::frameReady() {
+    if (cursor_ && running_) samplePointer();
+    update();
+}
+
 void XmbItem::trackPointer() {
-    if (cursor_ && running_) { pointerTimer_.start(); return; }
-    pointerTimer_.stop();
-    if (simulator_) simulator_->setPointer(this,std::nullopt);
+    if (!(cursor_ && running_) && simulator_) simulator_->setPointer(this,std::nullopt);
 }
 
 void XmbItem::setFrameRate(int rate) {

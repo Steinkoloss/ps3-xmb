@@ -21,7 +21,10 @@ public:
     // the corners' bounding box and maps it onto the target.
     void setScreen(const std::array<QPointF,4>& corners, double canvasAspect) { corners_ = corners; aspect_ = canvasAspect; }
     void show(const OriginalSimulation::Frame& frame, QSize size);
-    void render(GLuint target, QSize size) { display_->render(target,size); }
+    // texture: the target's RGBA8 colour texture, or 0 (Renderer::render). Leaves alpha at 1.
+    void render(GLuint target, QSize size, GLuint texture = 0) { display_->render(target,size,texture); }
+    // Free the render targets while nothing is drawn; the next render makes them again.
+    void releaseTargets() { display_->releaseTargets(); }
     QImage capture(QSize size);
 private:
     void build();
@@ -57,7 +60,8 @@ public:
     // Simulate for a canvas (only its aspect matters) and show one screen of it: corners on the
     // canvas as OriginalDisplay::setScreen, rendered at the screen's pixel size.
     void advance(double seconds, QSize canvas, const std::array<QPointF,4>& corners, QSize screen);
-    void render(GLuint target, QSize size) { display_.render(target,size); }
+    void render(GLuint target, QSize size, GLuint texture = 0) { display_.render(target,size,texture); }
+    void releaseTargets() { display_.releaseTargets(); }
     QImage capture(QSize size) { return display_.capture(size); }
     std::vector<float> mesh() const;   // 9 floats per vertex, for checkpoints
     void setPointer(std::optional<std::array<float,2>> pointer) { simulation_.setPointer(pointer); }

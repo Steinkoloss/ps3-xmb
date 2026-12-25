@@ -16,7 +16,11 @@ public:
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
-    void render(GLuint destination, QSize size);
+    // texture: the destination's colour texture, if it has one and holds RGBA8. The passes then
+    // draw straight into it; without it they draw into a target of their own and copy it over.
+    void render(GLuint destination, QSize size, GLuint texture = 0);
+    // Free the targets while nothing is drawn; the next render makes them again.
+    void releaseTargets();
     QImage capture(QSize size);
     std::vector<float> captureFloat(QSize size);
     // Asynchronous float capture: render and start a PBO read; collect waits for it.
@@ -51,28 +55,32 @@ public:
     // size renders directly.
     void mapping(QSize source, const std::array<QPointF, 4>& corners) { mappedSize_ = source; mappedCorners_ = corners; }
 private:
-    struct Target { GLuint texture=0, framebuffer=0; QSize size; GLenum type=GL_TEXTURE_2D; };
+    // Targets that are a level of another target's texture, or the caller's, don't own it.
+    struct Target { GLuint texture=0, framebuffer=0; QSize size; GLenum type=GL_TEXTURE_2D; bool ownsTexture=false, ownsFramebuffer=false; };
     enum class Geometry { Quad, Sheet, Particles };
     // One texture of a pass: an earlier pass's target, a supplied texture or a decoded file.
     struct Binding { GLuint unit=0, sampler=0, file=0; GLenum type=GL_TEXTURE_2D; int pass=-1; QString supplied;
         bool flip=false, repeat=false; };
     // A pass draws into its own target, into an earlier pass's ("into": what is there stays, as
     // the firmware blends onto the framebuffer), or, last and without blending, into the output.
+    // "levelOf": the target is mipmap "level" of an earlier pass's texture, which saves a separate
+    // allocation (drivers round small targets up to 256 KB each).
     struct Pass { QString name; std::unique_ptr<GlProgram> program; Target target; std::vector<Binding> bindings;
         QSize size; int heightDivisor=1; GLenum format=GL_RGBA8, type=GL_TEXTURE_2D; Geometry geometry=Geometry::Quad;
-        unsigned particleBit=1; int into=-1, over=-1; bool add=false, mipmaps=false, bottomUp=false;
+        unsigned particleBit=1; int into=-1, over=-1, levelOf=-1, level=0, levels=1; bool add=false, mipmaps=false, bottomUp=false;
         QRectF crop; GLuint cropArray=0, cropBuffer=0; };
     Pass& pass(const QString& name);
     int passIndex(const QString& name, size_t before) const;
     GLuint sampler(GLint minify, GLint wrapS, GLint wrapT, int level);
     void dump(const Pass& pass, const Target& target);
-    Target createTarget(QSize size, GLenum format, GLenum type=GL_TEXTURE_2D);
+    Target createTarget(QSize size, GLenum format, GLenum type=GL_TEXTURE_2D, int levels=1);
+    void attach(Target& target, int level);
     GLuint imageTexture(const QString& path, GLenum wrap, GLenum type);
     void destroyTarget(Target& target);
     void bindMesh(const QString& path);
     void createQuads();
     void drawQuad(const Pass& pass);
-    void renderGraph(GLuint destination, QSize size);
+    void renderGraph(GLuint destination, QSize size, GLuint texture);
     void drawMapped(GLuint destination, QSize size);
     void drawParticles();
     std::vector<Pass> passes_;
