@@ -287,49 +287,55 @@ SurfaceEvaluator::Grid SurfaceEvaluator::projectNative(const Grid& nodes, const 
 
 // Patches (0x45c0): 16 x 16 bicubic B-spline patches over the 19 x 19 controls, each sampled
 // 8 x 8 at t = k * 16/127; position, then normal = dv x du (unnormalised), then 0.
-SurfaceEvaluator::Mesh SurfaceEvaluator::subdivideNative(const Grid& grid) const {
+void SurfaceEvaluator::subdivideNative(const Grid& grid, Mesh& mesh) const {
     // Same sums in the same order as the scalar form; one SSE register per 4-float vector.
     alignas(16) float b[8][4], d[8][4];
     for (unsigned k = 0; k < 8; ++k) {
         const auto bk = basis(float(k) * 16.0f / 127.0f), dk = slope(float(k) * 16.0f / 127.0f);
         for (unsigned i = 0; i < 4; ++i) { b[k][i] = bk[i]; d[k][i] = dk[i]; }
     }
-    __m128 controls[19 * 19];
-    for (unsigned n = 0; n < 19 * 19; ++n) controls[n] = _mm_loadu_ps(grid[n].data());
-    Mesh mesh(128 * 128);
-    for (unsigned pr = 0; pr < 16; ++pr)
+    // Along u for each of the 19 control rows: position and u-derivative at all 128 columns.
+    // Up to four rows of patches use the same control row.
+    __m128 along[19][128], alongSlope[19][128];
+    for (unsigned r = 0; r < 19; ++r)
         for (unsigned pc = 0; pc < 16; ++pc) {
-            // Along u for each of the four control rows: position and u-derivative.
-            __m128 along[8][4], alongSlope[8][4];
-            for (unsigned x = 0; x < 8; ++x)
-                for (unsigned r = 0; r < 4; ++r) {
-                    __m128 p = _mm_setzero_ps(), s = _mm_setzero_ps();
-                    for (unsigned i = 0; i < 4; ++i) {
-                        const __m128 control = controls[(pr + r) * 19 + pc + i];
-                        p = _mm_add_ps(p, _mm_mul_ps(_mm_set1_ps(b[x][i]), control));
-                        s = _mm_add_ps(s, _mm_mul_ps(_mm_set1_ps(d[x][i]), control));
-                    }
-                    along[x][r] = p; alongSlope[x][r] = s;
+            __m128 control[4];
+            for (unsigned i = 0; i < 4; ++i) control[i] = _mm_loadu_ps(grid[r * 19 + pc + i].data());
+            for (unsigned x = 0; x < 8; ++x) {
+                __m128 p = _mm_setzero_ps(), s = _mm_setzero_ps();
+                for (unsigned i = 0; i < 4; ++i) {
+                    p = _mm_add_ps(p, _mm_mul_ps(_mm_set1_ps(b[x][i]), control[i]));
+                    s = _mm_add_ps(s, _mm_mul_ps(_mm_set1_ps(d[x][i]), control[i]));
                 }
-            for (unsigned y = 0; y < 8; ++y)
-                for (unsigned x = 0; x < 8; ++x) {
-                    __m128 p = _mm_setzero_ps(), du = _mm_setzero_ps(), dv = _mm_setzero_ps();
-                    for (unsigned r = 0; r < 4; ++r) {
-                        p = _mm_add_ps(p, _mm_mul_ps(_mm_set1_ps(b[y][r]), along[x][r]));
-                        du = _mm_add_ps(du, _mm_mul_ps(_mm_set1_ps(b[y][r]), alongSlope[x][r]));
-                        dv = _mm_add_ps(dv, _mm_mul_ps(_mm_set1_ps(d[y][r]), along[x][r]));
-                    }
-                    alignas(16) float P[4], U[4], V[4];
-                    _mm_store_ps(P, p); _mm_store_ps(U, du); _mm_store_ps(V, dv);
-                    auto& vertex = mesh[(pr * 8 + y) * 128 + pc * 8 + x];
-                    for (unsigned c = 0; c < 4; ++c) vertex[c] = P[c];
-                    vertex[4] = V[1] * U[2] - V[2] * U[1];
-                    vertex[5] = V[2] * U[0] - V[0] * U[2];
-                    vertex[6] = V[0] * U[1] - V[1] * U[0];
-                    vertex[7] = 0;
-                }
+                along[r][pc * 8 + x] = p; alongSlope[r][pc * 8 + x] = s;
+            }
         }
-    return mesh;
+    mesh.resize(128 * 128);
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128 xyz = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+    __m128i special = _mm_setzero_si128();   // any lane with an all-ones exponent is inf or NaN
+    const auto yzx = [](__m128 a) { return _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 0, 2, 1)); };
+    const auto zxy = [](__m128 a) { return _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 1, 0, 2)); };
+    for (unsigned y = 0; y < 128; ++y) {
+        const unsigned pr = y / 8;
+        __m128 by[4], dy[4];
+        for (unsigned r = 0; r < 4; ++r) { by[r] = _mm_set1_ps(b[y % 8][r]); dy[r] = _mm_set1_ps(d[y % 8][r]); }
+        auto* row = mesh.data() + y * 128;
+        for (unsigned x = 0; x < 128; ++x) {
+            __m128 p = _mm_setzero_ps(), u = _mm_setzero_ps(), v = _mm_setzero_ps();
+            for (unsigned r = 0; r < 4; ++r) {
+                p = _mm_add_ps(p, _mm_mul_ps(by[r], along[pr + r][x]));
+                u = _mm_add_ps(u, _mm_mul_ps(by[r], alongSlope[pr + r][x]));
+                v = _mm_add_ps(v, _mm_mul_ps(dy[r], along[pr + r][x]));
+            }
+            const __m128 normal = _mm_and_ps(xyz, _mm_sub_ps(_mm_mul_ps(yzx(v), zxy(u)), _mm_mul_ps(zxy(v), yzx(u))));
+            _mm_storeu_ps(row[x].data(), p);
+            _mm_storeu_ps(row[x].data() + 4, normal);
+            special = _mm_or_si128(special, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(p), exponent), exponent));
+            special = _mm_or_si128(special, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(normal), exponent), exponent));
+        }
+    }
+    if (_mm_movemask_epi8(special)) throw std::runtime_error("Non-finite original surface result");
 }
 
 namespace {
@@ -351,11 +357,15 @@ SurfaceEvaluator::Grid SurfaceEvaluator::project(const Grid& nodes, const Matrix
     return native;
 }
 
-SurfaceEvaluator::Mesh SurfaceEvaluator::subdivide(const Grid& grid) {
-    if (original_) return subdivideOriginal(grid);
+void SurfaceEvaluator::subdivide(const Grid& grid, Mesh& mesh) {
+    if (original_) { mesh = subdivideOriginal(grid); return; }
     requireFinite(grid, "Non-finite original surface input");
-    auto native = subdivideNative(grid);
-    requireFinite(native, "Non-finite original surface result");
-    if (verify_) std::fprintf(stderr, "native subdivide: largest relative difference %.3g\n", largest(native, subdivideOriginal(grid)));
-    return native;
+    subdivideNative(grid, mesh);
+    if (verify_) std::fprintf(stderr, "native subdivide: largest relative difference %.3g\n", largest(mesh, subdivideOriginal(grid)));
+}
+
+SurfaceEvaluator::Mesh SurfaceEvaluator::subdivide(const Grid& grid) {
+    Mesh mesh;
+    subdivide(grid, mesh);
+    return mesh;
 }

@@ -58,6 +58,7 @@ std::array<uint32_t, 2> vertexBuffers{};
 // counter (bss, 0 at load) hashed like the exposure noise; tick 0xd15d6a2c at 0x4dfa0 is a
 // per-frame counter. On the console both also advance for other qgl users.
 uint32_t randomState = 0, ticks = 0, gridData = 0, uniformObjects = 0;
+const std::array<float, 8>* hostGrid = nullptr;   // the emission grid, during particleFrame
 constexpr uint32_t toneObject = 0x01008000;
 constexpr std::array<uint32_t, 7> arrayFields = {0x44,0x74,0xa4,0xd4,0x104,0x134,0x164};
 constexpr uint32_t arrayBytes = 361 * 16;
@@ -598,12 +599,20 @@ float ropeRandom(uint32_t& state) {
 }
 }
 
+namespace {
+// The rope's arithmetic is fused multiply-adds. Without FMA instructions each one is a call into
+// the maths library, so CPUs that have them run a second copy of the same code (as ParticleLoop
+// does); std::fma rounds the same either way.
+#define MOYOU_FUSED [[gnu::target("avx2,fma,prefer-vector-width=128"), gnu::flatten]]
+bool fusedCpu() {
+    static const bool fused = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !std::getenv("MOYOU_BASELINE_CPU");
+    return fused;
+}
+
 // Rope step 0x0204bed0: previous state ← current, time advance (wrapping the deformer at 10),
 // structural and bend springs to the nodes one and two to the left and above, a random
 // perturbation, integration with damping, then the row constraints 0x0204bce0.
-void RopeSolver::step() {
-    std::vector<uint8_t> before;
-    if (verifyNative()) before.assign(vm_base + object, vm_base + 0x01020000);
+inline void ropeStep() {
     const unsigned W = vm_read32(object + 0x2c), H = vm_read32(object + 0x30), count = W * H;
     const uint32_t previous = vm_read32(object + 0xa4), current = vm_read32(object + 0xd4), velocity = vm_read32(object + 0x164);
     std::memmove(vm_base + previous, vm_base + current, size_t(count) * 16);
@@ -670,32 +679,13 @@ void RopeSolver::step() {
         Vel[last] = V4{{0.0f, 0.0f, 0.0f, 0.0f}};
     }
     for (unsigned i = 0; i < count; ++i) { storeV4(current + i * 16, P[i]); storeV4(velocity + i * 16, Vel[i]); }
-    if (!before.empty()) {
-        std::vector<uint8_t> native(vm_base + object, vm_base + 0x01020000);
-        std::memcpy(vm_base + object, before.data(), before.size());
-        stepOriginal();
-        reportDifference("rope step", native.data(), vm_base + object, native.size());
-        std::memcpy(vm_base + object, native.data(), native.size());
-    }
 }
+MOYOU_FUSED void ropeStepFused() { ropeStep(); }
 
-// Rope frame 0x0204f814: fixed 60 Hz steps from the accumulated time, then each node blended
-// between the last two states and scaled in y/z by the deformer's profile along x.
-void RopeSolver::advance(double seconds) {
-    if (!std::isfinite(seconds) || seconds < 0 || seconds > 1)
-        throw std::runtime_error("Invalid original frame interval");
-    std::vector<uint8_t> before;
-    if (verifyNative()) before.assign(vm_base + object, vm_base + 0x01020000);
-    // fmuls on a double operand, as the translation computes it: double product, then single.
-    const float frames = float(seconds * 60.0);
-    float accumulated = readFloat(object + 0x2cc) + frames;
-    writeFloat(object + 0x2d0, frames);
-    writeFloat(object + 0x2cc, accumulated);
-    while (readFloat(object + 0x2cc) > 1.0f) {
-        step();
-        writeFloat(object + 0x2cc, readFloat(object + 0x2cc) - 1.0f);
-    }
-    accumulated = readFloat(object + 0x2cc);
+// Rope frame 0x0204f814, after its steps: each node blended between the last two states and
+// scaled in y/z by the deformer's profile along x.
+inline void ropeBlend() {
+    const float accumulated = readFloat(object + 0x2cc);
     const unsigned count = vm_read32(object + 0x2c) * vm_read32(object + 0x30);
     const uint32_t blended = vm_read32(object + 0x44), previous = vm_read32(object + 0xa4), current = vm_read32(object + 0xd4);
     const float origin = readFloat(vm_read32(object) + 0xac);
@@ -712,6 +702,39 @@ void RopeSolver::advance(double seconds) {
         for (unsigned lane = 0; lane < 4; ++lane) p.v[lane] = std::fma(factor.v[lane], p.v[lane], -0.0f);
         storeV4(blended + i * 16, p);
     }
+}
+MOYOU_FUSED void ropeBlendFused() { ropeBlend(); }
+}
+
+void RopeSolver::step() {
+    std::vector<uint8_t> before;
+    if (verifyNative()) before.assign(vm_base + object, vm_base + 0x01020000);
+    if (fusedCpu()) ropeStepFused(); else ropeStep();
+    if (!before.empty()) {
+        std::vector<uint8_t> native(vm_base + object, vm_base + 0x01020000);
+        std::memcpy(vm_base + object, before.data(), before.size());
+        stepOriginal();
+        reportDifference("rope step", native.data(), vm_base + object, native.size());
+        std::memcpy(vm_base + object, native.data(), native.size());
+    }
+}
+
+// Rope frame 0x0204f814: fixed 60 Hz steps from the accumulated time, then the blend.
+void RopeSolver::advance(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0 || seconds > 1)
+        throw std::runtime_error("Invalid original frame interval");
+    std::vector<uint8_t> before;
+    if (verifyNative()) before.assign(vm_base + object, vm_base + 0x01020000);
+    // fmuls on a double operand, as the translation computes it: double product, then single.
+    const float frames = float(seconds * 60.0);
+    const float accumulated = readFloat(object + 0x2cc) + frames;
+    writeFloat(object + 0x2d0, frames);
+    writeFloat(object + 0x2cc, accumulated);
+    while (readFloat(object + 0x2cc) > 1.0f) {
+        step();
+        writeFloat(object + 0x2cc, readFloat(object + 0x2cc) - 1.0f);
+    }
+    if (fusedCpu()) ropeBlendFused(); else ropeBlend();
     if (!before.empty()) {
         std::vector<uint8_t> native(vm_base + object, vm_base + 0x01020000);
         std::memcpy(vm_base + object, before.data(), before.size());
@@ -1251,9 +1274,10 @@ unsigned RopeSolver::particleFrame(uint32_t system, uint32_t layer, const std::v
     if (grid.size() != size_t(width) * height) throw std::runtime_error("Invalid particle emission grid");
     if (!gridData) gridData = particleAllocate(grid.size() * 32, 0x80);
     if (!allowed(gridData, grid.size() * 32, true)) throw std::runtime_error("Particle emission grid outside guest memory");
-    auto* words = reinterpret_cast<uint32_t*>(vm_base + gridData);
-    for (size_t i = 0; i < grid.size(); ++i)
-        for (unsigned c = 0; c < 8; ++c) words[i * 8 + c] = __builtin_bswap32(std::bit_cast<uint32_t>(grid[i][c]));
+    // The native frame samples a few vertices of the caller's grid; only the original code needs
+    // all of it in guest memory. The block stays allocated: other addresses must not move.
+    struct Release { ~Release() { hostGrid = nullptr; } } release;
+    hostGrid = grid.data();
     writeFloat(vm_read32(layer + 0xb0) + 0x14, aspect);
     // ParticlesLayer frame 0x02031f44: live parameters from the menu copy plus the
     // SPE deltas scaled by the layer's clamped factors (+0x140, +0x160).
@@ -1281,6 +1305,11 @@ unsigned RopeSolver::particleFrame(uint32_t system, uint32_t layer, const std::v
     // MOYOU_VERIFY_NATIVE=1 compares it with the original every frame.
     const char* frameMode = std::getenv("MOYOU_PARTICLE_FRAME");
     const bool nativeFrame = !frameMode || std::strcmp(frameMode, "original");
+    if (!nativeFrame || verifyNative()) {
+        auto* words = reinterpret_cast<uint32_t*>(vm_base + gridData);
+        for (size_t i = 0; i < grid.size(); ++i)
+            for (unsigned c = 0; c < 8; ++c) words[i * 8 + c] = __builtin_bswap32(std::bit_cast<uint32_t>(grid[i][c]));
+    }
     if (!nativeFrame) {
         cpu.gpr[3] = layer;
         cpu.fpr[1] = seconds;
@@ -1945,12 +1974,11 @@ V4 sampleGrid(uint32_t layer, int32_t u, int32_t v) {
     int32_t uu = u % W, vv = v - (v / H) * H;
     if (uu < 0) uu += W;
     if (vv < 0) vv += H;
-    const uint32_t grid = vm_read32(layer + 0x40);
-    if (!grid) return positiveZero;
-    const V4 vertex = loadV4(grid + uint32_t(uu + vv * W) * 32);
+    if (!hostGrid) return positiveZero;
+    const auto& vertex = hostGrid[uu + vv * W];
     float m[16];
     for (unsigned i = 0; i < 16; ++i) m[i] = readFloat(layer + 0x50 + i * 4);
-    const auto r = transform(m, vertex.v);
+    const auto r = transform(m, vertex.data());
     return v4(r[0], r[1], r[2], r[3]);
 }
 

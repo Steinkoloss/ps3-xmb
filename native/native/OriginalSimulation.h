@@ -59,6 +59,7 @@ private:
     // Drawn with the next update's sheet (the firmware double-buffers particle vertices too).
     struct Particles { std::vector<float> vertices; RopeSolver::ParticleUniforms uniforms; } nextParticles_;
     std::shared_ptr<const SurfaceEvaluator::Mesh> particleSheet_;   // at the last particle update
+    std::vector<std::shared_ptr<SurfaceEvaluator::Mesh>> sheets_;   // their memory, in turn
     float amount_ = 1;
     double particleTime_ = 0;   // 60 Hz frames owed to the particles, within one either way
     Constants constants_;

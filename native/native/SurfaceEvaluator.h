@@ -25,11 +25,12 @@ public:
     // runs both and reports the largest difference.
     Grid project(const Grid& nodes, const Matrix& matrix);
     Mesh subdivide(const Grid& clipGrid);
+    void subdivide(const Grid& clipGrid, Mesh& mesh);   // reuses the mesh's memory
     Grid projectOriginal(const Grid& nodes, const Matrix& matrix);
     Mesh subdivideOriginal(const Grid& clipGrid);
 private:
     Grid projectNative(const Grid& nodes, const Matrix& matrix) const;
-    Mesh subdivideNative(const Grid& clipGrid) const;
+    void subdivideNative(const Grid& clipGrid, Mesh& mesh) const;
     std::array<Vector, 7 * 7 * 11> lattice_{};
     Vector scale1_{}, scale2_{}, offset_{}, reciprocal_{};
     std::array<Vector, 128> controls_{};

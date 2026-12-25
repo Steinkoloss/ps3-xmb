@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QMatrix4x4>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -183,7 +184,12 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     lastRibbon_ = matrix; haveRibbon_ = true;
     auto clip = surface_->project(rope_->positions(),matrix);
     Frame frame;
-    frame.sheet = std::make_shared<const SurfaceEvaluator::Mesh>(surface_->subdivide(clip));
+    // Half a megabyte: reuse the memory of a sheet that no display or earlier frame holds any more.
+    auto sheet = std::find_if(sheets_.begin(),sheets_.end(),[](const auto& s) { return s.use_count() == 1; });
+    if (sheet == sheets_.end()) sheet = sheets_.insert(sheet,std::make_shared<SurfaceEvaluator::Mesh>());
+    else std::atomic_thread_fence(std::memory_order_acquire);   // after the other thread's last read
+    surface_->subdivide(clip,**sheet);
+    frame.sheet = *sheet;
     // The firmware's particle frame has no time step: it moves the sparkles by 1/60 s. Run it
     // once per 1/60 s that passed. Most intervals round to a whole number of frames; what is
     // left over adds up and is made good a whole frame at a time, so timer jitter never makes
