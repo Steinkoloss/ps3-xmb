@@ -182,11 +182,18 @@ private:
                 std::unique_lock lock(control_->mutex);
                 control_->wake.wait_until(lock,next,[&] { return stop_; });
                 // Simulate only frames that get shown: wait until a screen takes this one.
-                control_->wake.wait(lock,[&] {
+                // Re-request a paint if a screen dropped an update during a compositor transition.
+                while (!control_->wake.wait_for(lock,std::chrono::milliseconds(500),[&] {
                     if (stop_ || !running_) return true;
                     std::lock_guard frameLock(channel_->mutex);
                     return channel_->consumed + 1 >= channel_->frameId;  // one frame in flight
-                });
+                })) {
+                    lock.unlock();
+                    updateItems();
+                    lock.lock();
+                    next = Clock::now();
+                    if (stop_ || !running_) break;
+                }
                 if (stop_) break;
             }
         } catch (const std::exception& error) {
@@ -354,7 +361,6 @@ private:
         std::shared_ptr<const OriginalSimulation::Frame> frame;
         SceneFrame scene;
         uint64_t id;
-        bool consumed = false;
         {
             std::lock_guard lock(channel_->mutex);
             if (!display_ && channel_->constants) {
@@ -364,9 +370,9 @@ private:
             }
             id = channel_->frameId;
             if (display_ && id != shown_) { frame = channel_->frame; scene = channel_->scene; }
-            if (id > channel_->consumed) { channel_->consumed = id; consumed = true; }
+            channel_->consumed = std::max(channel_->consumed, id);
         }
-        if (consumed && channel_->taken) channel_->taken();
+        if (channel_->taken) channel_->taken();
         if (!display_) return false;
         if (month != monthShown_ || std::abs(hour - hourShown_) > 1.0 / 3600) {
             display_->setTime(month,hour);
@@ -454,7 +460,7 @@ void XmbItem::setRunning(bool running) {
     running_ = running;
     if (simulator_) simulator_->setRunning(this, running);
     trackPointer();
-    if (!running) update();   // one more frame, after which the renderer frees its targets
+    update();   // pause: one more frame to release targets; resume: draw and wake the simulator
     emit runningChanged();
 }
 
@@ -616,6 +622,7 @@ void XmbItem::itemChange(ItemChange change, const ItemChangeData& data) {
         areaChanged();
     };
     layoutConnections_.push_back(connect(data.window,&QWindow::screenChanged,this,[this] { areaChanged(); }));
+    layoutConnections_.push_back(connect(data.window,&QWindow::visibleChanged,this,[this](bool visible) { if (visible) update(); }));
     layoutConnections_.push_back(connect(qGuiApp,&QGuiApplication::screenAdded,this,watchAll));
     layoutConnections_.push_back(connect(qGuiApp,&QGuiApplication::screenRemoved,this,watchAll));
     layoutConnections_.push_back(connect(qGuiApp,&QGuiApplication::primaryScreenChanged,this,[this] { areaChanged(); }));
