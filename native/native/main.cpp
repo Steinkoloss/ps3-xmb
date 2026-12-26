@@ -81,6 +81,8 @@ int main(int argc, char** argv) {
     QSurfaceFormat format;
     format.setVersion(4, 3);
     format.setProfile(QSurfaceFormat::CoreProfile);
+    format.setDepthBufferSize(0);
+    format.setStencilBufferSize(0);
     format.setSwapInterval(1);
     QSurfaceFormat::setDefaultFormat(format);
     QGuiApplication application(argc, argv);
@@ -190,7 +192,7 @@ int main(int argc, char** argv) {
                         if (i == warm) { gl.glFinish(); start = std::clock(); }
                         step(1.0 / rate);
                         if (i >= warm) gl.glBeginQuery(GL_TIME_ELAPSED,queries[i - warm]);
-                        scene.render(target.handle(),size,target.texture());
+                        scene.render(target.handle(),size);
                         if (i >= warm) gl.glEndQuery(GL_TIME_ELAPSED);
                         gl.glFlush();
                     }

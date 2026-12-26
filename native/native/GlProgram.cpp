@@ -55,6 +55,11 @@ GlProgram::GlProgram(QOpenGLFunctions_4_3_Core& gl, const QString& directory,
             const QByteArray origin("layout(origin_upper_left) in vec4 gl_FragCoord;");
             if (!bytes.contains(origin)) error("Unexpected window origin in " + source);
             bytes.replace(origin,"");
+            // The target may be a slice of the output that starts further up.
+            const QByteArray entry("void main() {");
+            if (bytes.count(entry) != 1) error("Unexpected generated fragment program: " + source);
+            bytes.replace("gl_FragCoord","(gl_FragCoord + windowOrigin)");
+            bytes.replace(entry,"uniform vec4 windowOrigin;\n" + entry);
         }
         if (areaSampled && stage.first == QOpenGLShader::Fragment) {
             const QByteArray fetch("texture(tex0, "), entry("void main() {");
@@ -93,14 +98,22 @@ GlProgram::GlProgram(QOpenGLFunctions_4_3_Core& gl, const QString& directory,
     }
     initializeConstants(vertexMetadata_, true);
     initializeConstants(fragmentMetadata_, false);
-    gl_.glGenBuffers(2, buffers_);
+    gl_.glGenBuffers(1, &buffer_);
+    bufferSize_ = GLsizeiptr(std::bit_ceil(sizeof vertexConstants_ + fragmentConstants_.size() * sizeof(float)));
 }
 
-GlProgram::~GlProgram() { gl_.glDeleteBuffers(2, buffers_); }
+GlProgram::~GlProgram() { gl_.glDeleteBuffers(1, &buffer_); }
 
-void GlProgram::orientTexture(GLuint unit, bool flip, QSize size, bool repeat) {
+void GlProgram::windowOrigin(int row) {
+    if (row == windowRow_) return;
+    if (windowLocation_ < 0) windowLocation_ = program_.uniformLocation("windowOrigin");
+    if (windowLocation_ >= 0) program_.setUniformValue(windowLocation_, QVector4D(0,float(row),0,0));
+    windowRow_ = row;
+}
+
+void GlProgram::orientTexture(GLuint unit, bool flip, QSize size, bool repeat, float scale, float offset) {
     auto& state = orientations_[unit];
-    if (state.set && state.flip == flip && state.repeat == repeat && state.size == size) return;
+    if (state.set && state.flip == flip && state.repeat == repeat && state.size == size && state.scale == scale && state.offset == offset) return;
     if (!state.set) {
         state.transform = program_.uniformLocation(QString("textureTransform[%1]").arg(unit).toLatin1().constData());
         state.period = program_.uniformLocation(QString("texturePeriod[%1]").arg(unit).toLatin1().constData());
@@ -109,9 +122,10 @@ void GlProgram::orientTexture(GLuint unit, bool flip, QSize size, bool repeat) {
     }
     const bool rectangle = samplers_.at(unit) == GL_TEXTURE_RECTANGLE, wrapped = repeat && rectangle;
     if (wrapped && size.isEmpty()) error("Repeated original rectangle texture has no dimensions");
-    program_.setUniformValue(state.transform, QVector4D(1, flip ? -1 : 1, 0, flip ? (rectangle ? float(size.height()) : 1.0f) : 0));
+    if (rectangle && (scale != 1 || offset != 0)) error("Original rectangle texture cannot be a slice");
+    program_.setUniformValue(state.transform, QVector4D(1, flip ? -scale : scale, 0, (flip ? (rectangle ? float(size.height()) : scale) : 0) + offset));
     program_.setUniformValue(state.period,QVector2D(wrapped ? size.width() : 0,wrapped ? size.height() : 0));
-    state = {state.transform,state.period,true,flip,repeat,size};
+    state = {state.transform,state.period,true,flip,repeat,size,scale,offset};
 }
 
 void GlProgram::initializeConstants(const QJsonObject& metadata, bool vertex) {
@@ -168,29 +182,32 @@ void GlProgram::set(const QString& name, const QJsonArray& values, unsigned stag
 }
 
 void GlProgram::set(const Bindings& found, const float* values, int count) {
-    const auto write = [&](float* destination, int stage) {
+    const auto write = [&](float* destination) {
         if (!std::memcmp(values, destination, size_t(count) * sizeof(float))) return;
         std::copy_n(values, count, destination);
-        dirty_[stage] = true;
+        dirty_ = true;
     };
     for (int index : found.vertex) {
         if (index * 4 + count > static_cast<int>(vertexConstants_.size())) error("Vertex parameter exceeds bank");
-        write(vertexConstants_.data() + index * 4, 0);
+        write(vertexConstants_.data() + index * 4);
     }
     for (size_t offset : found.fragment) {
         if (count > 4 || offset + count > fragmentConstants_.size()) error("Fragment parameter exceeds bank");
-        write(fragmentConstants_.data() + offset, 1);
+        write(fragmentConstants_.data() + offset);
     }
 }
 
 void GlProgram::bind() {
     if (!program_.bind()) error("Cannot bind original shader program");
-    const std::pair<const float*, size_t> banks[] = {{vertexConstants_.data(), vertexConstants_.size()},
-                                                     {fragmentConstants_.data(), fragmentConstants_.size()}};
-    for (GLuint stage = 0; stage < 2; ++stage) {
-        gl_.glBindBufferBase(GL_UNIFORM_BUFFER, stage, buffers_[stage]);
-        if (!dirty_[stage]) continue;
-        gl_.glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(banks[stage].second * sizeof(float)), banks[stage].first, GL_DYNAMIC_DRAW);
-        dirty_[stage] = false;
+    constexpr GLsizeiptr vertexBytes = sizeof vertexConstants_;   // a multiple of any offset alignment (at most 256)
+    const auto fragmentBytes = GLsizeiptr(fragmentConstants_.size() * sizeof(float));
+    if (dirty_) {
+        gl_.glBindBuffer(GL_UNIFORM_BUFFER, buffer_);
+        gl_.glBufferData(GL_UNIFORM_BUFFER, bufferSize_, nullptr, GL_DYNAMIC_DRAW);
+        gl_.glBufferSubData(GL_UNIFORM_BUFFER, 0, vertexBytes, vertexConstants_.data());
+        gl_.glBufferSubData(GL_UNIFORM_BUFFER, vertexBytes, fragmentBytes, fragmentConstants_.data());
+        dirty_ = false;
     }
+    gl_.glBindBufferRange(GL_UNIFORM_BUFFER, 0, buffer_, 0, vertexBytes);
+    gl_.glBindBufferRange(GL_UNIFORM_BUFFER, 1, buffer_, vertexBytes, fragmentBytes);
 }

@@ -98,7 +98,7 @@ void OriginalDisplay::build() {
     bg["width"] = 64; bg["height"] = 32; bg["format"] = "rgba16f"; bg["bottomUp"] = true;
     // Folds of the sheet add up (ONE/ONE); the encode table splits the value over red and green.
     // The composition reads nothing but those two.
-    QJsonObject sheet = {{"name","ribbon"},{"geometry","sheet"},{"blend","add"},{"format","rg8"},
+    QJsonObject sheet = {{"name","ribbon"},{"geometry","sheet"},{"blend","add"},{"format","rg8"},{"banded","slice"},
         {"vertex",QString("lines/lib/moyou/lines%1.vpo").arg(int(line.at("SHADER")))},
         {"fragment",QString("lines/lib/moyou/lines%1.fpo").arg(int(line.at("SHADER")))},
         {"uniforms",QJsonObject{{"_Spacing",QJsonArray{line.at("SPACING")}},{"_Thinness",QJsonArray{line.at("THINNESS")}},
@@ -118,6 +118,7 @@ void OriginalDisplay::build() {
     // all count up from the bottom of the screen.
     composite["bottomUp"] = true;
     composite["windowBottomUp"] = true;
+    composite["banded"] = "slice"; composite["output"] = true;
     QJsonArray passes{bg,sheet,composite};
     auto glareSource = pass("glare-source-pre","GlareSourcePre",quadUniforms(),{{"0",QJsonObject{{"pass","composition"}}}});
     glareSource["fragment"] = "lines/lib/glutils/GlareSourcePre.fpo";
@@ -127,12 +128,12 @@ void OriginalDisplay::build() {
     glareSource["uniforms"] = sourceUniforms;
     // Two steps, mostly one axis each, averaging every source pixel.
     glareSource["areaSampled"] = true;
-    glareSource["width"] = 128; glareSource["heightDivisor"] = 2; glareSource["format"] = "rgba16f";
+    glareSource["width"] = 128; glareSource["heightDivisor"] = 2; glareSource["format"] = "rgba16f"; glareSource["banded"] = "slice";
     passes.append(glareSource);
     auto source = pass("glare-source","GlareSource",quadUniforms(),{{"0",QJsonObject{{"pass","glare-source-pre"}}}});
     source["fragment"] = "lines/lib/glutils/GlareSource.fpo";
     source["areaSampled"] = true;
-    source["width"] = 128; source["height"] = 64; source["format"] = "rgba16f"; source["mipmaps"] = true;
+    source["width"] = 128; source["height"] = 64; source["format"] = "rgba16f"; source["mipmaps"] = true; source["banded"] = "rows";
     passes.append(source);
     for (unsigned level = 0; level < 6; ++level) {
         const auto horizontal = QString("glare-x-%1").arg(level), vertical = QString("glare-y-%1").arg(level);

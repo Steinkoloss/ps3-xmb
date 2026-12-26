@@ -414,6 +414,8 @@ int main(int argc, char** argv) {
     QSurfaceFormat format;
     format.setVersion(4, 3);
     format.setProfile(QSurfaceFormat::CoreProfile);
+    format.setDepthBufferSize(0);   // nothing here uses them, and they take 5 bytes per pixel
+    format.setStencilBufferSize(0);
     format.setSwapInterval(1);
     QSurfaceFormat::setDefaultFormat(format);
     qInstallMessageHandler(logMessage);
