@@ -59,6 +59,9 @@ std::array<uint32_t, 2> vertexBuffers{};
 // per-frame counter. On the console both also advance for other qgl users.
 uint32_t randomState = 0, ticks = 0, gridData = 0, uniformObjects = 0;
 const std::array<float, 8>* hostGrid = nullptr;   // the emission grid, during particleFrame
+bool frustumCached = false;
+float frustumKey[14]{};
+uint8_t frustumData[128]{};
 constexpr uint32_t toneObject = 0x01008000;
 constexpr std::array<uint32_t, 7> arrayFields = {0x44,0x74,0xa4,0xd4,0x104,0x134,0x164};
 constexpr uint32_t arrayBytes = 361 * 16;
@@ -126,9 +129,44 @@ void drain(ppu_context* ctx) {
 [[noreturn]] void noOriginal() {
     throw std::runtime_error("Built without the original translations (MOYOU_CPU_DIRECTORY)");
 }
+inline uint8_t* guestRegion(uint32_t address, uint64_t size, bool write) {
+    for (uint64_t at = address, end = at + size; at < end; at = (at | 0xfff) + 1)
+        check(at, size_t(std::min<uint64_t>(end, (at | 0xfff) + 1) - at), write);
+    return vm_base + address;
+}
+
+// Math module 0x95f60 (_FSin; sine for which = 0, cosine for 1). Placed inline here so
+// MOYOU_FUSED callers compile it with hardware FMA instructions instead of libm calls.
+inline float firmwareSinCos(float x, int which) {
+    if (x != x) return x;
+    if (std::isinf(x)) return std::bit_cast<float>(0x7fc00000u);
+    if (x == 0) return which ? 1.0f : x;
+    if (double(x) < -40.7 || double(x) > 40.7) x = std::fmod(x, 6.2831854820251465f);
+    const float scaled = x * 0.6366197467f;
+    const int n = int(scaled > 0.0f ? scaled + 0.5f : scaled - 0.5f);
+    const unsigned quadrant = unsigned((n & 3) + which);
+    const float k = float(double(n));
+    float r = std::fma(k, -1.570796251f, x);
+    r = std::fma(k, -7.549790126e-08f, r);
+    const float epsilon = 0.000244140625f;
+    if (-epsilon >= r || r >= epsilon) {
+        const float r2 = r * r;
+        if (quadrant & 1) {
+            float p = std::fma(r2, -0.001360224909f, 0.04165669531f);
+            p = std::fma(r2, p, -0.4999990165f);
+            r = std::fma(r2, p, 1.0f);
+        } else {
+            const float r3 = r * r2;
+            float p = std::fma(r2, -0.0001950727019f, 0.008332075551f);
+            p = std::fma(r2, p, -0.1666665226f);
+            r = std::fma(r3, p, r);
+        }
+    } else if (quadrant & 1) r = 1.0f;
+    return quadrant & 2 ? -r : r;
+}
+
 // The math module's expf, pow, floorf and modf run natively (bit-identical over the live
 // scene: mesh, particle arena and image); MOYOU_LIBM=original runs the firmware's.
-float firmwareSinCos(float x, int which);
 float firmwareExp(float x);
 double firmwarePowInteger(double x, unsigned n);
 float vmaxf(float x, float y);
@@ -490,6 +528,7 @@ struct RopeSolver::State {
         particleFree.clear();
         vertexBuffers = {};
         ::randomState = ticks = gridData = uniformObjects = 0;
+        frustumCached = false;
         buildPagePermissions();
         capturedTextures.clear();
         lockedTextures.clear();
@@ -609,15 +648,38 @@ bool fusedCpu() {
     return fused;
 }
 
+inline V4 loadBe4(const uint8_t* p) {
+    V4 r;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t w;
+        std::memcpy(&w, p + i * 4, 4);
+        r.v[i] = std::bit_cast<float>(__builtin_bswap32(w));
+    }
+    return r;
+}
+inline void storeBe4(uint8_t* p, const V4& a) {
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t w = __builtin_bswap32(std::bit_cast<uint32_t>(a.v[i]));
+        std::memcpy(p + i * 4, &w, 4);
+    }
+}
+
 // Rope step 0x0204bed0: previous state ← current, time advance (wrapping the deformer at 10),
 // structural and bend springs to the nodes one and two to the left and above, a random
 // perturbation, integration with damping, then the row constraints 0x0204bce0.
 inline void ropeStep() {
     const unsigned W = vm_read32(object + 0x2c), H = vm_read32(object + 0x30), count = W * H;
     const uint32_t previous = vm_read32(object + 0xa4), current = vm_read32(object + 0xd4), velocity = vm_read32(object + 0x164);
-    std::memmove(vm_base + previous, vm_base + current, size_t(count) * 16);
-    std::vector<V4> P(count), Vel(count);
-    for (unsigned i = 0; i < count; ++i) { P[i] = loadV4(current + i * 16); Vel[i] = loadV4(velocity + i * 16); }
+    const size_t bytes = size_t(count) * 16;
+    uint8_t* prevPtr = guestRegion(previous, bytes, true);
+    uint8_t* curPtr = guestRegion(current, bytes, true);
+    uint8_t* velPtr = guestRegion(velocity, bytes, true);
+    std::memmove(prevPtr, curPtr, bytes);
+    V4 stackP[361], stackVel[361];
+    std::vector<V4> heapP, heapVel;
+    V4 *P = stackP, *Vel = stackVel;
+    if (count > 361) { heapP.resize(count); heapVel.resize(count); P = heapP.data(); Vel = heapVel.data(); }
+    for (unsigned i = 0; i < count; ++i) { P[i] = loadBe4(curPtr + i * 16); Vel[i] = loadBe4(velPtr + i * 16); }
     const float timestep = readFloat(object + 0x294) * 9.99999975e-05f;
     float time = timestep + readFloat(object + 0x2c0);
     writeFloat(object + 0x2c0, time);
@@ -633,17 +695,29 @@ inline void ropeStep() {
     const float tension = readFloat(object + 0x27c), bendTension = tension * 10.0f, length = readFloat(object + 0x278);
     const float perturbation = readFloat(object + 0x298);
     uint32_t random = vm_read32(object + 0x2d4);
+    // Shares dot0, estimate, t and error between ropeLength and ropeInverse (bit-identical).
+    const auto lengthAndInverse = [](float s, float& len, float& inv) {
+        const float e = estimate(s), t = std::fma(e, s, 0.0f);
+        const float err = std::fma(-e, t, 1.0f);
+        len = (s == 0 || e == 0) ? s : std::fma(err, std::fma(t, 0.5f, 0.0f), t);
+        const float r = std::fma(err, std::fma(e, 0.5f, 0.0f), e);
+        inv = r == r ? r : e;
+    };
     const auto spring = [&](unsigned node, unsigned neighbour) {
         const V4 d = sub(P[neighbour], P[node]);
-        const float strength = (ropeLength(dot0(d)) - length) * tension;
-        const V4 force = scale(scale(d, ropeInverse(dot0(d))), strength);
+        float len, inv;
+        lengthAndInverse(dot0(d), len, inv);
+        const float strength = (len - length) * tension;
+        const V4 force = scale(scale(d, inv), strength);
         Vel[node] = add(force, Vel[node]);
         Vel[neighbour] = sub(Vel[neighbour], force);
     };
     const auto bend = [&](unsigned node, unsigned neighbour) {
         const V4 d = sub(P[neighbour], P[node]);
-        const float stretch = std::fma(length, -2.0f, ropeLength(dot0(d)));
-        const V4 force = scale(scale(scale(d, ropeInverse(dot0(d))), stretch), bendTension);
+        float len, inv;
+        lengthAndInverse(dot0(d), len, inv);
+        const float stretch = std::fma(length, -2.0f, len);
+        const V4 force = scale(scale(scale(d, inv), stretch), bendTension);
         Vel[node] = add(force, Vel[node]);
         Vel[neighbour] = sub(Vel[neighbour], force);
     };
@@ -668,8 +742,8 @@ inline void ropeStep() {
     const float smoothed = std::fma(readFloat(object + 0x2c0) - readFloat(object + 0x2c4), 0.100000001f, readFloat(object + 0x2c4));
     writeFloat(object + 0x2c4, smoothed);
     const float endY = readFloat(object + 0x2a4), endZ = readFloat(object + 0x2a8);
+    const float push = readFloat(object + 0x294) * 0.0199999996f;
     for (unsigned row = 0; row < H; ++row) {
-        const float push = readFloat(object + 0x294) * 0.0199999996f;
         const float t = float(int32_t(row)) / float(int32_t(H)) + smoothed;
         Vel[row * W] = add(V4{{push, 0.0f, 0.0f, 0.0f}}, Vel[row * W]);
         const unsigned last = row * W + W - 1;
@@ -678,7 +752,7 @@ inline void ropeStep() {
         P[last] = V4{{0.0f, y, z, 1.0f}};
         Vel[last] = V4{{0.0f, 0.0f, 0.0f, 0.0f}};
     }
-    for (unsigned i = 0; i < count; ++i) { storeV4(current + i * 16, P[i]); storeV4(velocity + i * 16, Vel[i]); }
+    for (unsigned i = 0; i < count; ++i) { storeBe4(curPtr + i * 16, P[i]); storeBe4(velPtr + i * 16, Vel[i]); }
 }
 MOYOU_FUSED void ropeStepFused() { ropeStep(); }
 
@@ -689,8 +763,13 @@ inline void ropeBlend() {
     const unsigned count = vm_read32(object + 0x2c) * vm_read32(object + 0x30);
     const uint32_t blended = vm_read32(object + 0x44), previous = vm_read32(object + 0xa4), current = vm_read32(object + 0xd4);
     const float origin = readFloat(vm_read32(object) + 0xac);
+    const size_t bytes = size_t(count) * 16;
+    const uint8_t* prevPtr = guestRegion(previous, bytes, false);
+    const uint8_t* curPtr = guestRegion(current, bytes, false);
+    uint8_t* outPtr = guestRegion(blended, bytes, true);
+    const float oneMinus = 1.0f - accumulated;
     for (unsigned i = 0; i < count; ++i) {
-        V4 p = add(scale(loadV4(previous + i * 16), 1.0f - accumulated), scale(loadV4(current + i * 16), accumulated));
+        V4 p = add(scale(loadBe4(prevPtr + i * 16), oneMinus), scale(loadBe4(curPtr + i * 16), accumulated));
         const float along = p.v[0] - origin;
         float wave, t;
         if (along < 0.0f) { wave = firmwareSinCos(0.0f, 1); t = 0.0f; }
@@ -700,7 +779,7 @@ inline void ropeBlend() {
         const float profile = 1.29999995f - wave * (falloff * std::fma(1.0f - clamped, -2.0f, 3.0f));
         const V4 factor{{1.0f, profile, profile, 1.0f}};
         for (unsigned lane = 0; lane < 4; ++lane) p.v[lane] = std::fma(factor.v[lane], p.v[lane], -0.0f);
-        storeV4(blended + i * 16, p);
+        storeBe4(outPtr + i * 16, p);
     }
 }
 MOYOU_FUSED void ropeBlendFused() { ropeBlend(); }
@@ -777,11 +856,17 @@ void RopeSolver::advanceOriginal(double seconds) { noOriginal(); }
 
 RopeSolver::Nodes RopeSolver::positions() const {
     Nodes nodes;
+    const uint8_t* ptr = guestRegion(arrays, 361 * 16, false);
+    uint32_t special = 0;
     for (unsigned node = 0; node < 361; ++node)
         for (unsigned c = 0; c < 4; ++c) {
-            nodes[node][c] = readFloat(arrays + node * 16 + c * 4);
-            if (!std::isfinite(nodes[node][c])) throw std::runtime_error("Non-finite original rope coordinate");
+            uint32_t w;
+            std::memcpy(&w, ptr + node * 16 + c * 4, 4);
+            w = __builtin_bswap32(w);
+            special |= uint32_t((w & 0x7f800000u) == 0x7f800000u);
+            nodes[node][c] = std::bit_cast<float>(w);
         }
+    if (special) throw std::runtime_error("Non-finite original rope coordinate");
     return nodes;
 }
 float RopeSolver::time() const { return readFloat(object + 0x2c0); }
@@ -1417,9 +1502,6 @@ RopeSolver::ParticleUniforms RopeSolver::particleUniforms(uint32_t system) {
     const auto vector = [&](uint32_t address) { Vector v; for (unsigned i = 0; i < 4; ++i) v[i] = readFloat(address + i * 4); return v; };
     const auto field = [&](uint32_t offset) { return readFloat(system + offset); };
     const bool drawn = vm_read32(system + 0x16fc) && !vm_read8(system + 0x1704);
-    for (const char* name : {"_ParticleSize", "_Transparency", "_Focus", "_FocusCurves", "_FrontFacingQuaternion", "_NearControl",
-                             "_LifeBoundsMin", "_LifeBoundsMax", "_Darkness", "_Glare"}) uniforms.vertex[name] = {};
-    for (const char* name : {"_Color", "_NearControl", "_Glare", "_Gamma", "_IridescentExp"}) uniforms.fragment[name] = {};
     if (drawn) {
         uniforms.camera = inverseCameraView();   // 0x0204081c: the modelview stack top's inverse
         for (unsigned c = 0; c < 3; ++c) for (unsigned r = 0; r < 3; ++r)
@@ -1430,23 +1512,24 @@ RopeSolver::ParticleUniforms RopeSolver::particleUniforms(uint32_t system) {
                            field(0x13d0), field(0x13d4), field(0x13d8), 0.0f,
                            field(0x13e8), field(0x13e4), field(0x13ec), field(0x13f4)};
         uniforms.lightPack = uniforms.fragmentLightPack = light;
+        using PU = ParticleUniforms;
         auto& v = uniforms.vertex;
-        v["_ParticleSize"] = {field(0x1400), field(0x1404), field(0x1408), 0};
-        v["_Darkness"] = {field(0x1418), field(0x142c), 0, 0};
-        v["_Transparency"] = {field(0x13f0), field(0x13fc), 0, 0};
-        v["_Focus"] = {field(0x140c), field(0x140c) + field(0x1410), field(0x1420), field(0x1420) + field(0x1424)};
-        v["_FrontFacingQuaternion"] = {0, 0, 0, 1};
-        v["_NearControl"] = {field(0x1434), field(0x141c), field(0x1430), 0};
-        v["_LifeBoundsMin"] = vector(system + 0x900);
-        v["_LifeBoundsMax"] = vector(system + 0x910);
-        v["_FocusCurves"] = {field(0x1414), field(0x1428), field(0x1358), 0};
-        v["_Glare"] = {field(0x1438), field(0x143c), field(0x1440), field(0x1444)};
+        v[PU::ParticleSize] = {field(0x1400), field(0x1404), field(0x1408), 0};
+        v[PU::Darkness] = {field(0x1418), field(0x142c), 0, 0};
+        v[PU::Transparency] = {field(0x13f0), field(0x13fc), 0, 0};
+        v[PU::Focus] = {field(0x140c), field(0x140c) + field(0x1410), field(0x1420), field(0x1420) + field(0x1424)};
+        v[PU::FrontFacingQuaternion] = {0, 0, 0, 1};
+        v[PU::NearControl] = {field(0x1434), field(0x141c), field(0x1430), 0};
+        v[PU::LifeBoundsMin] = vector(system + 0x900);
+        v[PU::LifeBoundsMax] = vector(system + 0x910);
+        v[PU::FocusCurves] = {field(0x1414), field(0x1428), field(0x1358), 0};
+        v[PU::Glare] = {field(0x1438), field(0x143c), field(0x1440), field(0x1444)};
         auto& f = uniforms.fragment;
-        f["_Color"] = vector(system + 0x1340);
-        f["_Gamma"] = {field(0x1350), 0, 0, 0};
-        f["_NearControl"] = v["_NearControl"];
-        f["_Glare"] = v["_Glare"];
-        f["_IridescentExp"] = {field(0x13f8), 0, 0, 0};
+        f[PU::Color] = vector(system + 0x1340);
+        f[PU::Gamma] = {field(0x1350), 0, 0, 0};
+        f[PU::FragNearControl] = v[PU::NearControl];
+        f[PU::FragGlare] = v[PU::Glare];
+        f[PU::IridescentExp] = {field(0x13f8), 0, 0, 0};
     }
     uniforms.passes = (vm_read32(system + 0x1484) + 1) & 3;
     if (!verifyNative()) return uniforms;
@@ -1455,15 +1538,8 @@ RopeSolver::ParticleUniforms RopeSolver::particleUniforms(uint32_t system) {
     compare("uniform camera", uniforms.camera, original.camera);
     compare("uniform light pack", uniforms.lightPack, original.lightPack);
     compare("uniform fragment light pack", uniforms.fragmentLightPack, original.fragmentLightPack);
-    for (const auto* maps : {&uniforms.vertex, &uniforms.fragment}) {
-        const auto& other = maps == &uniforms.vertex ? original.vertex : original.fragment;
-        if (maps->size() != other.size()) std::fprintf(stderr, "native uniforms: 1 bytes differ (names)\n");
-        for (const auto& [name, value] : *maps) {
-            const auto found = other.find(name);
-            if (found == other.end()) std::fprintf(stderr, "native uniform %s: 1 bytes differ (missing)\n", name.c_str());
-            else compare(("uniform " + name).c_str(), value, found->second);
-        }
-    }
+    compare("uniform vertex vectors", uniforms.vertex, original.vertex);
+    compare("uniform fragment vectors", uniforms.fragment, original.fragment);
     if (uniforms.passes != original.passes) std::fprintf(stderr, "native uniform passes: 1 bytes differ\n");
     return uniforms;
 }
@@ -1497,23 +1573,24 @@ RopeSolver::ParticleUniforms RopeSolver::particleUniformsOriginal(uint32_t syste
     cpu.gpr[5] = handles + 4;
     moyou_rope_func_0205C254(&cpu); drain(&cpu);
     ParticleUniforms uniforms;
+    using PU = ParticleUniforms;
     const auto vector = [&](uint32_t object) { Vector v; for (unsigned i = 0; i < 4; ++i) v[i] = readFloat(object + 0x10 + i * 4); return v; };
     const auto matrix = [&](uint32_t object) { Matrix m; for (unsigned i = 0; i < 16; ++i) m[i] = readFloat(object + 0x10 + i * 4); return m; };
     uniforms.camera = matrix(vertex + 0xf0);
     uniforms.lightPack = matrix(vertex + 0x180);
-    for (const auto& [name, offset] : std::initializer_list<std::pair<const char*, uint32_t>>{
-            {"_ParticleSize",0x150},{"_Transparency",0x1e0},{"_Focus",0x210},{"_FocusCurves",0x240},
-            {"_FrontFacingQuaternion",0x270},{"_NearControl",0x2a0},{"_LifeBoundsMin",0x2d0},
-            {"_LifeBoundsMax",0x300},{"_Darkness",0x330},{"_Glare",0x360}})
-        uniforms.vertex[name] = vector(vertex + offset);
+    for (const auto& [idx, offset] : std::initializer_list<std::pair<int, uint32_t>>{
+            {PU::ParticleSize,0x150},{PU::Transparency,0x1e0},{PU::Focus,0x210},{PU::FocusCurves,0x240},
+            {PU::FrontFacingQuaternion,0x270},{PU::NearControl,0x2a0},{PU::LifeBoundsMin,0x2d0},
+            {PU::LifeBoundsMax,0x300},{PU::Darkness,0x330},{PU::Glare,0x360}})
+        uniforms.vertex[idx] = vector(vertex + offset);
     uniforms.fragmentLightPack = matrix(fragment + 0x50);
-    uniforms.fragment["_Color"] = vector(fragment + 0xb0);
+    uniforms.fragment[PU::Color] = vector(fragment + 0xb0);
     // Fragment object (binders 0x02060044..0x0206023c): LightPack 0x50, Color 0xb0, Gamma 0xe0,
     // NearControl 0x100, Glare 0x160, IridescentExp 0x190.
-    uniforms.fragment["_NearControl"] = vector(fragment + 0x100);
-    uniforms.fragment["_Glare"] = vector(fragment + 0x160);
-    uniforms.fragment["_Gamma"] = {readFloat(fragment + 0xe0 + 0xc - 0x10 + 0x10),0,0,0};
-    uniforms.fragment["_IridescentExp"] = {readFloat(fragment + 0x190 + 0xc),0,0,0};
+    uniforms.fragment[PU::FragNearControl] = vector(fragment + 0x100);
+    uniforms.fragment[PU::FragGlare] = vector(fragment + 0x160);
+    uniforms.fragment[PU::Gamma] = {readFloat(fragment + 0xe0 + 0xc - 0x10 + 0x10),0,0,0};
+    uniforms.fragment[PU::IridescentExp] = {readFloat(fragment + 0x190 + 0xc),0,0,0};
     uniforms.passes = (vm_read32(system + 0x1484) + 1) & 3;
     return uniforms;
 }
@@ -1630,21 +1707,52 @@ std::vector<uint8_t> RopeSolver::guestBytes(uint32_t address, uint32_t size) con
     return {vm_base + address, vm_base + address + size};
 }
 
+namespace {
+[[gnu::target("avx2,f16c,prefer-vector-width=128")]]
+void unpackParticleVerticesF16c(const uint8_t* src, float* dst, unsigned count) {
+    const __m128i bswap32 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, -1,-1,-1,-1,-1,-1,-1,-1);
+    for (unsigned p = 0; p < count; ++p) {
+        const uint8_t* rec = src + size_t(p) * 32;
+        const __m128i pos = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rec)), bswap32);
+        const __m128i halfs = _mm_shuffle_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(rec + 16)), bswap16);
+        _mm_storeu_ps(dst + size_t(p) * 8, _mm_castsi128_ps(pos));
+        _mm_storeu_ps(dst + size_t(p) * 8 + 4, _mm_cvtph_ps(halfs));
+    }
+}
+}
+
 std::vector<float> RopeSolver::particleVertices(uint32_t system) const {
     const auto count = vm_read32(system + 0x16fc), buffer = vertexBuffers[1 - vm_read32(system + 0x16f4)];
+    std::vector<float> values(size_t(count) * 8);
+    if (!count) return values;
+    const uint8_t* src = guestRegion(buffer, uint64_t(count) * 32, false);
+    static const bool f16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && !std::getenv("MOYOU_BASELINE_CPU");
+    if (f16c) {
+        unpackParticleVerticesF16c(src, values.data(), count);
+        return values;
+    }
     // Record (0x0205d7b0, attribute setup 0x0205e5c8): float4 position+size, half4 rotation
     // (attribute 11), half4 previous position (attribute 10, unused by the programs).
     const auto half = [](uint16_t bits) {
-        const uint32_t sign = uint32_t(bits & 0x8000) << 16, exponent = (bits >> 10) & 0x1f, mantissa = bits & 0x3ff;
-        if (!exponent) return (bits & 0x8000 ? -1.0f : 1.0f) * std::ldexp(float(mantissa), -24);
-        if (exponent == 31) return std::bit_cast<float>(sign | 0x7f800000u | (mantissa << 13));
-        return std::bit_cast<float>(sign | ((exponent + 112) << 23) | (mantissa << 13));
+        const uint32_t sign = uint32_t(bits & 0x8000u) << 16, exponent = (bits >> 10) & 0x1fu, mantissa = bits & 0x3ffu;
+        if (!exponent) {
+            if (!mantissa) return std::bit_cast<float>(sign);
+            return (bits & 0x8000u ? -1.0f : 1.0f) * std::ldexp(float(mantissa), -24);
+        }
+        if (exponent == 31u) return std::bit_cast<float>(sign | 0x7f800000u | (mantissa << 13));
+        return std::bit_cast<float>(sign | ((exponent + 112u) << 23) | (mantissa << 13));
     };
-    std::vector<float> values(count * 8);
     for (unsigned p = 0; p < count; ++p) {
-        const auto record = buffer + p * 32;
-        for (unsigned i = 0; i < 4; ++i) values[p * 8 + i] = readFloat(record + i * 4);
-        for (unsigned i = 0; i < 4; ++i) values[p * 8 + 4 + i] = half(vm_read16(record + 16 + i * 2));
+        const uint8_t* record = src + size_t(p) * 32;
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t w; std::memcpy(&w, record + i * 4, 4);
+            values[size_t(p) * 8 + i] = std::bit_cast<float>(__builtin_bswap32(w));
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            uint16_t h; std::memcpy(&h, record + 16 + i * 2, 2);
+            values[size_t(p) * 8 + 4 + i] = half(__builtin_bswap16(h));
+        }
     }
     return values;
 }
@@ -1706,24 +1814,59 @@ std::array<RopeSolver::Texture, 2> RopeSolver::texturesOriginal() {
 std::array<RopeSolver::Texture, 2> RopeSolver::texturesOriginal() { noOriginal(); }
 #endif
 
+namespace {
+[[gnu::target("avx2,fma,prefer-vector-width=128")]]
+void exposureNoiseFused(uint32_t& state, float dither, uint8_t* out) {
+    const __m128i c15731 = _mm_set1_epi32(15731);
+    const __m128i c789221 = _mm_set1_epi32(789221);
+    const __m128i c1376312589 = _mm_set1_epi32(1376312589);
+    const __m128i mask31 = _mm_set1_epi32(0x7fffffff);
+    const __m128i byteMask = _mm_set1_epi32(0xff);
+    const __m128i rgbSpread = _mm_set1_epi32(0x00010101);
+    const __m128 scaleHash = _mm_set1_ps(-9.31322574615478515625e-10f);
+    const __m128 one = _mm_set1_ps(1.0f), negOne = _mm_set1_ps(-1.0f), half = _mm_set1_ps(0.5f);
+    const __m128 vDither = _mm_set1_ps(dither), eight = _mm_set1_ps(8.0f), c255 = _mm_set1_ps(255.0f);
+    __m128i vn = _mm_add_epi32(_mm_set1_epi32(int(state)), _mm_setr_epi32(1, 2, 3, 4));
+    const __m128i step4 = _mm_set1_epi32(4);
+    for (unsigned pixel = 0; pixel < 32 * 32; pixel += 4) {
+        const __m128i v = _mm_xor_si128(vn, _mm_slli_epi32(vn, 13));
+        const __m128i v2 = _mm_mullo_epi32(v, v);
+        const __m128i inner = _mm_add_epi32(_mm_mullo_epi32(v2, c15731), c789221);
+        const __m128i hash = _mm_and_si128(_mm_add_epi32(_mm_mullo_epi32(v, inner), c1376312589), mask31);
+        __m128 f = _mm_fmadd_ps(_mm_cvtepi32_ps(hash), scaleHash, one);
+        f = _mm_fmadd_ps(f, half, half);
+        f = _mm_mul_ps(_mm_mul_ps(f, vDither), eight);
+        f = _mm_min_ps(_mm_max_ps(f, negOne), one);
+        const __m128i bytes = _mm_and_si128(_mm_cvttps_epi32(_mm_mul_ps(f, c255)), byteMask);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + pixel * 4), _mm_mullo_epi32(bytes, rgbSpread));
+        vn = _mm_add_epi32(vn, step4);
+    }
+    state += 32 * 32;
+}
+}
+
 // Dither noise of the original exposure update 0x02071794 (loop at 0x02071ba4): the
 // same RNG word (tone+0x150), hash, single-precision steps and byte packing.
 std::vector<uint8_t> RopeSolver::exposureNoise() {
     std::vector<uint8_t> noise(32 * 32 * 4);
     uint32_t state = vm_read32(toneObject + 0x150);
     const float dither = readFloat(toneObject + 0x2dc);
-    for (unsigned pixel = 0; pixel < 32 * 32; ++pixel) {
-        const uint32_t n = ++state, v = n ^ (n << 13);
-        const uint32_t hash = (v * (v * v * 15731u + 789221u) + 1376312589u) & 0x7fffffffu;
-        float f = std::fma(float(hash), -9.31322574615478515625e-10f, 1.0f);
-        f = std::fma(f, 0.5f, 0.5f);
-        f = f * dither;
-        f = f * 8.0f;
-        if (f < -1.0f) f = -1.0f; else if (f > 1.0f) f = 1.0f;
-        const float scaled = f * 255.0f;
-        const auto byte = uint8_t(int32_t(scaled));   // fctiwz, low byte
-        noise[pixel * 4] = noise[pixel * 4 + 1] = noise[pixel * 4 + 2] = byte;
-        noise[pixel * 4 + 3] = 0;
+    if (fusedCpu() && std::isfinite(dither)) {
+        exposureNoiseFused(state, dither, noise.data());
+    } else {
+        for (unsigned pixel = 0; pixel < 32 * 32; ++pixel) {
+            const uint32_t n = ++state, v = n ^ (n << 13);
+            const uint32_t hash = (v * (v * v * 15731u + 789221u) + 1376312589u) & 0x7fffffffu;
+            float f = std::fma(float(hash), -9.31322574615478515625e-10f, 1.0f);
+            f = std::fma(f, 0.5f, 0.5f);
+            f = f * dither;
+            f = f * 8.0f;
+            if (f < -1.0f) f = -1.0f; else if (f > 1.0f) f = 1.0f;
+            const float scaled = f * 255.0f;
+            const auto byte = uint8_t(int32_t(scaled));   // fctiwz, low byte
+            noise[pixel * 4] = noise[pixel * 4 + 1] = noise[pixel * 4 + 2] = byte;
+            noise[pixel * 4 + 3] = 0;
+        }
     }
     vm_write32(toneObject + 0x150, state);
     return noise;
@@ -2298,49 +2441,69 @@ void particleLayerFrame(uint32_t layer) {
     }
     writeFloat(system + 0x9a4, std::fma(readFloat(layer + 0x1d4), readFloat(live + 0xe8), readFloat(live + 0x54)) + readFloat(layer + 0x604));
     writeFloat(system + 0x9a0, readFloat(layer + 0xc0));
-    {   // 0x0202c588: flow table decay
-        const float decay = readFloat(layer + 0xbc);
-        for (uint32_t entry = 0; entry < 512 * 3; ++entry) {
-            float f = std::fma(float(int8_t(vm_read8(system + 0x180 + entry))), 0.00787401572f, -0.0f);
-            f = vminf(vmaxf(std::fma(f, decay, -0.0f), -1.0f), 1.0f);
-            const float scaled = std::fma(f, 127.0f, -0.0f);
-            vm_write8(system + 0x180 + entry, uint8_t(scaled != scaled ? 0 : int32_t(scaled)));
+    {   // 0x0202c588: flow table decay (all-zero table decays to all zeros).
+        uint8_t* table = guestRegion(system + 0x180, 512 * 3, true);
+        uint64_t any = 0;
+        for (uint32_t off = 0; off < 512 * 3; off += 8) {
+            uint64_t w; std::memcpy(&w, table + off, 8); any |= w;
+        }
+        if (any) {
+            const float decay = readFloat(layer + 0xbc);
+            for (uint32_t entry = 0; entry < 512 * 3; ++entry) {
+                float f = std::fma(float(int8_t(table[entry])), 0.00787401572f, -0.0f);
+                f = vminf(vmaxf(std::fma(f, decay, -0.0f), -1.0f), 1.0f);
+                const float scaled = std::fma(f, 127.0f, -0.0f);
+                table[entry] = uint8_t(scaled != scaled ? 0 : int32_t(scaled));
+            }
         }
     }
     {   // Camera frustum at depth 9 (E at sys+0x800, inverse at sys+0x840) and bounds.
         const uint32_t camera = vm_read32(layer + 0xb0);
-        float eye[4], target[4], up[4];
-        for (unsigned i = 0; i < 4; ++i) { eye[i] = readFloat(camera + 0x60 + i * 4); target[i] = readFloat(camera + 0x70 + i * 4); up[i] = readFloat(camera + 0x80 + i * 4); }
-        const auto view = lookAt(eye, target, up);
-        const float tangent = std::tan(readFloat(camera + 0x20) * 0.5f);
-        float height = tangent * 9.0f, width = height * readFloat(camera + 0x14);
-        height = height + height; width = width + width;
-        V4 back;
-        for (unsigned i = 0; i < 3; ++i) back.v[i] = std::fma(9.0f, -view[8 + i], -0.0f);
-        back.v[3] = 1.0f;
-        const auto apply = [](const float* m, const V4& x) { const auto r = transform(m, x.v); return v4(r[0], r[1], r[2], r[3]); };
-        float N[16];
-        const V4 columns[4] = {apply(view.data(), v4(1, 0, 0, 0)), apply(view.data(), v4(0, 1, 0, 0)), apply(view.data(), v4(0, 0, 1, 0)), apply(view.data(), back)};
-        for (unsigned c = 0; c < 4; ++c) for (unsigned i = 0; i < 4; ++i) N[c * 4 + i] = columns[c].v[i];
-        const V4 A = apply(N, fmaLanes(v4(width, width, width, width), v4(1, 0, 0, 0), negativeZero));
-        const V4 B = apply(N, fmaLanes(v4(height, height, height, height), v4(0, 1, 0, 0), negativeZero));
-        const V4 C = apply(N, fmaLanes(v4(1, 1, 1, 1), v4(0, 0, 1, 0), negativeZero));
-        const V4 D = apply(N, v4(0, 0, 0, 1));
-        const V4 zero = positiveZero;
-        V4 b0 = fmaLanes(B, zero, negativeZero), a0 = fmaLanes(A, zero, negativeZero), c0 = fmaLanes(C, zero, negativeZero);
-        V4 col0 = add(A, b0), col2 = add(a0, b0), col1 = add(a0, B);
-        const V4 halfB = fmaLanes(v4(-0.5f, -0.5f, -0.5f, -0.5f), B, negativeZero);
-        col0 = add(col0, c0);
-        const V4 d0 = fmaLanes(D, zero, negativeZero);
-        col1 = add(col1, c0);
-        col2 = add(col2, C);
-        const V4 corner = fmaLanes(v4(-0.5f, -0.5f, -0.5f, -0.5f), A, halfB);
-        col0 = add(col0, d0); col1 = add(col1, d0); col2 = add(col2, d0);
-        const V4 shifted = fmaLanes(zero, C, corner);
-        storeV4(system + 0x800, col0); storeV4(system + 0x810, col1); storeV4(system + 0x820, col2);
-        storeV4(system + 0x830, fmaLanes(v4(1, 1, 1, 1), D, shifted));
-        const auto inverse = inverseMatrix(system + 0x800);
-        for (unsigned i = 0; i < 16; ++i) writeFloat(system + 0x840 + i * 4, inverse[i]);
+        float key[14];
+        for (unsigned i = 0; i < 4; ++i) {
+            key[i] = readFloat(camera + 0x60 + i * 4);
+            key[4 + i] = readFloat(camera + 0x70 + i * 4);
+            key[8 + i] = readFloat(camera + 0x80 + i * 4);
+        }
+        key[12] = readFloat(camera + 0x20);
+        key[13] = readFloat(camera + 0x14);
+        if (frustumCached && std::memcmp(frustumKey, key, sizeof key) == 0) {
+            std::memcpy(guestRegion(system + 0x800, 128, true), frustumData, 128);
+        } else {
+            const auto view = lookAt(key, key + 4, key + 8);
+            const float tangent = std::tan(key[12] * 0.5f);
+            float height = tangent * 9.0f, width = height * key[13];
+            height = height + height; width = width + width;
+            V4 back;
+            for (unsigned i = 0; i < 3; ++i) back.v[i] = std::fma(9.0f, -view[8 + i], -0.0f);
+            back.v[3] = 1.0f;
+            const auto apply = [](const float* m, const V4& x) { const auto r = transform(m, x.v); return v4(r[0], r[1], r[2], r[3]); };
+            float N[16];
+            const V4 columns[4] = {apply(view.data(), v4(1, 0, 0, 0)), apply(view.data(), v4(0, 1, 0, 0)), apply(view.data(), v4(0, 0, 1, 0)), apply(view.data(), back)};
+            for (unsigned c = 0; c < 4; ++c) for (unsigned i = 0; i < 4; ++i) N[c * 4 + i] = columns[c].v[i];
+            const V4 A = apply(N, fmaLanes(v4(width, width, width, width), v4(1, 0, 0, 0), negativeZero));
+            const V4 B = apply(N, fmaLanes(v4(height, height, height, height), v4(0, 1, 0, 0), negativeZero));
+            const V4 C = apply(N, fmaLanes(v4(1, 1, 1, 1), v4(0, 0, 1, 0), negativeZero));
+            const V4 D = apply(N, v4(0, 0, 0, 1));
+            const V4 zero = positiveZero;
+            V4 b0 = fmaLanes(B, zero, negativeZero), a0 = fmaLanes(A, zero, negativeZero), c0 = fmaLanes(C, zero, negativeZero);
+            V4 col0 = add(A, b0), col2 = add(a0, b0), col1 = add(a0, B);
+            const V4 halfB = fmaLanes(v4(-0.5f, -0.5f, -0.5f, -0.5f), B, negativeZero);
+            col0 = add(col0, c0);
+            const V4 d0 = fmaLanes(D, zero, negativeZero);
+            col1 = add(col1, c0);
+            col2 = add(col2, C);
+            const V4 corner = fmaLanes(v4(-0.5f, -0.5f, -0.5f, -0.5f), A, halfB);
+            col0 = add(col0, d0); col1 = add(col1, d0); col2 = add(col2, d0);
+            const V4 shifted = fmaLanes(zero, C, corner);
+            storeV4(system + 0x800, col0); storeV4(system + 0x810, col1); storeV4(system + 0x820, col2);
+            storeV4(system + 0x830, fmaLanes(v4(1, 1, 1, 1), D, shifted));
+            const auto inverse = inverseMatrix(system + 0x800);
+            for (unsigned i = 0; i < 16; ++i) writeFloat(system + 0x840 + i * 4, inverse[i]);
+            std::memcpy(frustumKey, key, sizeof key);
+            std::memcpy(frustumData, guestRegion(system + 0x800, 128, false), 128);
+            frustumCached = true;
+        }
         storeV4(system + 0x900, v4(-10.0f, -10.0f, -12.0f, 0.0f));
         storeV4(system + 0x910, v4(10.0f, 10.0f, 7.0f, 0.0f));
         if (vm_read8(layer + 0xb4)) {
@@ -2549,38 +2712,6 @@ float firmwareExp(float x) {
     return std::ldexp(value, n);
 }
 
-// Math module 0x95f60 (_FSin; sine for which = 0, cosine for 1). Classified first (0x95ad8):
-// NaN returns itself, infinity the default NaN, zero returns itself (sine) or 1 (cosine).
-// |x| > 40.7 is first reduced with the module's fmodf (0x93284, exact, so equal to IEEE
-// fmodf) by 2π in single precision. Then quadrant n from x * 2/π, two-part reduction,
-// single-precision fused polynomials.
-float firmwareSinCos(float x, int which) {
-    if (x != x) return x;
-    if (std::isinf(x)) return std::bit_cast<float>(0x7fc00000u);
-    if (x == 0) return which ? 1.0f : x;
-    if (double(x) < -40.7 || double(x) > 40.7) x = std::fmod(x, 6.2831854820251465f);
-    const float scaled = x * 0.6366197467f;
-    const int n = int(scaled > 0.0f ? scaled + 0.5f : scaled - 0.5f);
-    const unsigned quadrant = unsigned((n & 3) + which);
-    const float k = float(double(n));
-    float r = std::fma(k, -1.570796251f, x);
-    r = std::fma(k, -7.549790126e-08f, r);
-    const float epsilon = 0.000244140625f;
-    if (-epsilon >= r || r >= epsilon) {
-        const float r2 = r * r;
-        if (quadrant & 1) {
-            float p = std::fma(r2, -0.001360224909f, 0.04165669531f);
-            p = std::fma(r2, p, -0.4999990165f);
-            r = std::fma(r2, p, 1.0f);
-        } else {
-            const float r3 = r * r2;
-            float p = std::fma(r2, -0.0001950727019f, 0.008332075551f);
-            p = std::fma(r2, p, -0.1666665226f);
-            r = std::fma(r3, p, r);
-        }
-    } else if (quadrant & 1) r = 1.0f;
-    return quadrant & 2 ? -r : r;
-}
 float vmaxf(float x, float y) {
     if (x != x || y != y) return x + y;
     if (x == 0 && y == 0) return std::signbit(x) ? y : x;

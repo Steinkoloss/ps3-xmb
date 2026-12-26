@@ -9,6 +9,10 @@
 #include <bit>
 #include <cmath>
 #include <stdexcept>
+#include <tuple>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#endif
 
 namespace {
 [[noreturn]] void error(const QString& text) { throw std::runtime_error(text.toStdString()); }
@@ -41,6 +45,9 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
     createQuads();
     if (graph.contains("mesh")) bindMesh(QDir(root_).filePath(graph.value("mesh").toString()));
     const auto specifications = graph.value("passes").toArray();
+    using ProgramKey = std::tuple<QString, QString, bool, bool, bool, bool>;
+    std::map<ProgramKey, std::shared_ptr<GlProgram::Compiled>> compiledPrograms;
+    std::map<QString, QByteArray> sourceCache;
     for (const auto& value : specifications) {
         const auto spec = value.toObject();
         Pass pass;
@@ -48,9 +55,16 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
         if (pass.name.isEmpty()) error("Render pass has no name");
         if (passIndex(pass.name, passes_.size()) >= 0) error("Duplicated original pass name: " + pass.name);
         const bool final = passes_.size() + 1 == size_t(specifications.size());
-        pass.program = std::make_unique<GlProgram>(static_cast<QOpenGLFunctions_4_3_Core&>(*this), directory, programs,
-            spec.value("vertex").toString(), spec.value("fragment").toString(), spec.value("alphaTest").toString() == "greater0",
-            spec.value("windowBottomUp").toBool(), spec.value("areaSampled").toBool(), spec.value("opaque").toBool());
+        const QString vertex = spec.value("vertex").toString(), fragment = spec.value("fragment").toString();
+        const bool alphaGreaterZero = spec.value("alphaTest").toString() == "greater0";
+        const bool windowBottomUp = spec.value("windowBottomUp").toBool();
+        const bool areaSampled = spec.value("areaSampled").toBool();
+        const bool opaque = spec.value("opaque").toBool();
+        const ProgramKey key{vertex, fragment, alphaGreaterZero, windowBottomUp, areaSampled, opaque};
+        auto& compiled = compiledPrograms[key];
+        if (!compiled) compiled = GlProgram::compile(directory, programs, vertex, fragment,
+            alphaGreaterZero, windowBottomUp, areaSampled, opaque, &sourceCache);
+        pass.program = std::make_unique<GlProgram>(static_cast<QOpenGLFunctions_4_3_Core&>(*this), compiled);
         const auto uniforms = spec.value("uniforms").toObject();
         for (auto i = uniforms.begin(); i != uniforms.end(); ++i) pass.program->set(i.key(), i.value().toArray());
         pass.size = QSize(spec.value("width").toInt(),spec.value("height").toInt());   // 0: the output's
@@ -62,6 +76,7 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
         pass.particleBit = unsigned(spec.value("particleBit").toInt(1));
         pass.bottomUp = spec.value("bottomUp").toBool();
         pass.mipmaps = spec.value("mipmaps").toBool();
+        pass.cached = spec.value("cached").toBool();
         if (pass.mipmaps && (final || pass.type != GL_TEXTURE_2D)) error("Original mipmap source needs an intermediate 2D target");
         pass.add = spec.value("blend").toString() == "add";
         if (spec.contains("blend") && !pass.add) error("Unadapted original blend mode");
@@ -96,6 +111,7 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
             (void)type;
             if (!textures.contains(QString::number(unit))) error("Original texture binding is missing in " + pass.name);
         }
+        bool staticBindings = true;
         for (auto i = textures.begin(); i != textures.end(); ++i) {
             bool valid;
             Binding binding;
@@ -106,8 +122,11 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
             binding.repeat = source.value("repeat").toBool();
             bool mipmapped = false;
             int level = source.value("level").toInt(-1);
-            if (source.contains("native")) binding.supplied = source.value("native").toString();
-            else if (source.contains("pass")) {
+            if (source.contains("native")) {
+                binding.supplied = source.value("native").toString();
+                staticBindings = false;
+            } else if (source.contains("pass")) {
+                staticBindings = false;
                 binding.pass = passIndex(source.value("pass").toString(), passes_.size());
                 if (binding.pass < 0) error("Original pass samples a missing predecessor");
                 // Targets have their first row at the bottom; quads run texture v downwards.
@@ -122,9 +141,11 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
                     levels = std::max(levels,level >= 0 ? level + 1 : 32);
                 }
                 if (passes_[size_t(binding.pass)].type != binding.type) error("Original pass samples an incompatible texture target");
-            } else
+            } else {
                 binding.file = imageTexture(QDir(root_).filePath(source.value("file").toString()),
                     binding.repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE, binding.type);
+                binding.fileSize = imageSizes_.at(binding.file);
+            }
             binding.flip = source.value("flipY").toBool(binding.flip);
             const auto wrap = [&](const char* key) -> GLint {
                 if (binding.type != GL_TEXTURE_2D) return GL_CLAMP_TO_EDGE;   // the shader adapter repeats
@@ -138,15 +159,15 @@ Renderer::Renderer(const QString& directory, QJsonObject graph, QString resource
                 wrap("wrapS"), wrap("wrapT"), level);
             pass.bindings.push_back(std::move(binding));
         }
+        if (pass.cached && (pass.into >= 0 || pass.over >= 0 || pass.banded != Banded::No ||
+                pass.geometry != Geometry::Quad || pass.output || final || !staticBindings))
+            pass.cached = false;
         passes_.push_back(std::move(pass));
     }
     if (passes_.empty()) error("Render graph has no original programs");
 }
 
 Renderer::~Renderer() {
-    if (readFence_) glDeleteSync(readFence_);
-    if (readBuffer_) glDeleteBuffers(1, &readBuffer_);
-    destroyTarget(readTarget_);
     for (auto& pass : passes_) {
         destroyTarget(pass.target);
         if (pass.cropArray) glDeleteVertexArrays(1, &pass.cropArray);
@@ -276,8 +297,9 @@ void Renderer::destroyTarget(Target& target) {
 }
 
 void Renderer::releaseTargets() {
-    for (auto& pass : passes_) destroyTarget(pass.target);
+    for (auto& pass : passes_) { destroyTarget(pass.target); pass.cachedValid = false; }
     destroyTarget(mappedTarget_);
+    checkErrors_ = true;
 }
 
 GLuint Renderer::imageTexture(const QString& path, GLenum wrap, GLenum type) {
@@ -345,17 +367,56 @@ void Renderer::createMesh() {
 // Live meshes come from SurfaceEvaluator, which rejects non-finite results; captures are
 // checked where they are read.
 void Renderer::mesh(const float* vertices) {
+    // Per-row and overall vertical NDC bounds while vertices are still warm in CPU cache:
+    // bands only draw strips that overlap them.
+    meshLow_ = INFINITY; meshHigh_ = -INFINITY;
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+    const __m128 zero = _mm_setzero_ps(), posInf = _mm_set1_ps(INFINITY), negInf = _mm_set1_ps(-INFINITY);
+    const __m128 allOnes = _mm_cmpeq_ps(zero, zero);
+    for (int r = 0; r < 128; ++r) {
+        __m128 vmin = posInf, vmax = negInf, good = allOnes;
+        const float* p = vertices + size_t(r) * 128 * 8;
+        for (int c = 0; c < 32; ++c, p += 32) {
+            const __m128 a = _mm_loadu_ps(p), b = _mm_loadu_ps(p + 8), c2 = _mm_loadu_ps(p + 16), d = _mm_loadu_ps(p + 24);
+            const __m128 ab = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+            const __m128 cd = _mm_shuffle_ps(c2, d, _MM_SHUFFLE(3, 1, 3, 1));
+            const __m128 vy = _mm_shuffle_ps(ab, cd, _MM_SHUFFLE(2, 0, 2, 0));
+            const __m128 vw = _mm_shuffle_ps(ab, cd, _MM_SHUFFLE(3, 1, 3, 1));
+            good = _mm_and_ps(good, _mm_cmpgt_ps(vw, zero));
+            const __m128 ndc = _mm_div_ps(vy, vw);
+            vmin = _mm_min_ps(vmin, ndc);
+            vmax = _mm_max_ps(vmax, ndc);
+        }
+        if (_mm_movemask_ps(good) != 15) {
+            rowLow_[size_t(r)] = -INFINITY; rowHigh_[size_t(r)] = INFINITY;
+        } else {
+            vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
+            vmin = _mm_min_ss(vmin, _mm_shuffle_ps(vmin, vmin, 1));
+            vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+            vmax = _mm_max_ss(vmax, _mm_shuffle_ps(vmax, vmax, 1));
+            rowLow_[size_t(r)] = _mm_cvtss_f32(vmin);
+            rowHigh_[size_t(r)] = _mm_cvtss_f32(vmax);
+        }
+        meshLow_ = std::min(meshLow_, rowLow_[size_t(r)]);
+        meshHigh_ = std::max(meshHigh_, rowHigh_[size_t(r)]);
+    }
+#else
+    for (int r = 0; r < 128; ++r) {
+        float lo = INFINITY, hi = -INFINITY;
+        const float* p = vertices + size_t(r) * 128 * 8;
+        for (int c = 0; c < 128; ++c, p += 8) {
+            const float y = p[1], w = p[3];
+            if (!(w > 0)) { lo = -INFINITY; hi = INFINITY; break; }
+            lo = std::min(lo, y / w); hi = std::max(hi, y / w);
+        }
+        rowLow_[size_t(r)] = lo; rowHigh_[size_t(r)] = hi;
+        meshLow_ = std::min(meshLow_, lo); meshHigh_ = std::max(meshHigh_, hi);
+    }
+#endif
     createMesh();
     glBindBuffer(GL_ARRAY_BUFFER, meshVertices_);
     glBufferData(GL_ARRAY_BUFFER, 128 * 128 * 8 * sizeof(float), vertices, systemMemory);
     meshReady_ = true;
-    // How far up and down the screen the sheet reaches: bands it misses need not draw it.
-    meshLow_ = INFINITY; meshHigh_ = -INFINITY;
-    for (int i = 0; i < 128 * 128; ++i) {
-        const float y = vertices[i * 8 + 1], w = vertices[i * 8 + 3];
-        if (!(w > 0)) { meshLow_ = -INFINITY; meshHigh_ = INFINITY; break; }   // behind the camera
-        meshLow_ = std::min(meshLow_,y / w); meshHigh_ = std::max(meshHigh_,y / w);
-    }
 }
 
 void Renderer::meshCoordinates(const std::vector<float>& coordinates) {
@@ -396,6 +457,7 @@ void Renderer::quadRect(const QString& name, QRectF rect) {
     auto& target = pass(name);
     if (target.crop == rect) return;
     target.crop = rect;
+    target.cachedValid = false;
     if (rect.isEmpty()) return;
     const auto vertices = quadVertices(rect, target.bottomUp);
     if (!target.cropArray) {
@@ -444,20 +506,37 @@ void Renderer::drawParticles() {
     glBindVertexArray(particleArray_);
     // The blend constant clamps to 1, so an intensity above it takes a second draw.
     for (float scale = particleScale_; scale > 0; scale -= 1) {
-        if (scale >= 1) glBlendFunc(GL_ONE,GL_ONE);
-        else { glBlendColor(scale,scale,scale,scale); glBlendFunc(GL_CONSTANT_COLOR,GL_ONE); }
+        if (scale >= 1) {
+            if (blendState_ != 1) { glBlendFunc(GL_ONE, GL_ONE); blendState_ = 1; }
+        } else {
+            glBlendColor(scale, scale, scale, scale);
+            glBlendFunc(GL_CONSTANT_COLOR, GL_ONE);
+            blendState_ = 2;
+        }
         glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, particleCount_);
     }
 }
 
 void Renderer::render(GLuint destination, QSize size) {
-    if (mappedSize_.isEmpty()) { renderGraph(destination, size); return; }
-    if (mappedTarget_.size != mappedSize_) {
-        destroyTarget(mappedTarget_);
-        mappedTarget_ = createTarget(mappedSize_, GL_RGBA8);
+    static const bool alwaysCheck = qEnvironmentVariableIsSet("MOYOU_CHECK_GL");
+    const bool check = checkErrors_ || alwaysCheck;
+    if (check) while (glGetError() != GL_NO_ERROR) {}
+    if (mappedSize_.isEmpty()) {
+        renderGraph(destination, size);
+    } else {
+        if (mappedTarget_.size != mappedSize_) {
+            destroyTarget(mappedTarget_);
+            mappedTarget_ = createTarget(mappedSize_, GL_RGBA8);
+            checkErrors_ = true;
+        }
+        renderGraph(mappedTarget_.framebuffer, mappedSize_);
+        drawMapped(destination, size);
     }
-    renderGraph(mappedTarget_.framebuffer, mappedSize_);
-    drawMapped(destination, size);
+    if (check || checkErrors_) {
+        if (auto status = glGetError(); status != GL_NO_ERROR)
+            error("Original passes failed, OpenGL error " + QString::number(status, 16));
+        checkErrors_ = false;
+    }
 }
 
 void Renderer::drawMapped(GLuint destination, QSize size) {
@@ -511,7 +590,6 @@ void Renderer::drawMapped(GLuint destination, QSize size) {
     glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
     glBindVertexArray(0);
     glUseProgram(0);
-    if (auto status = glGetError(); status != GL_NO_ERROR) error("Mapped output failed, OpenGL error " + QString::number(status, 16));
 }
 
 namespace {
@@ -528,7 +606,6 @@ constexpr int bandMargin = 4;
 
 void Renderer::renderGraph(GLuint destination, QSize size) {
     // A host scene graph may share this context; establish the state the passes assume.
-    while (glGetError() != GL_NO_ERROR) {}
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_SCISSOR_TEST);
@@ -538,26 +615,30 @@ void Renderer::renderGraph(GLuint destination, QSize size) {
     glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
     glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
     glBlendEquation(GL_FUNC_ADD);
+    boundProgram_ = 0;
+    boundFramebuffer_ = ~0u;
+    blendState_ = -1;
+    boundSamplers_.fill(0);
     static const bool dumping = qEnvironmentVariableIsSet("MOYOU_DUMP_PASSES");   // whole targets
     const int bands = dumping ? 1 : bandCount(size.height());
     for (size_t index = 0; index < passes_.size();) {
         size_t end = index;
         while (end < passes_.size() && passes_[end].banded != Banded::No) ++end;
         for (int band = 0; band < bands; ++band)
-            for (size_t i = index; i < end; ++i) drawPass(i,destination,size,band,bands);
-        if (end == index) drawPass(end++,destination,size,0,1);
+            for (size_t i = index; i < end; ++i) drawPass(i,destination,size,band,bands,dumping);
+        if (end == index) drawPass(end++,destination,size,0,1,dumping);
         index = end;
     }
     // Leave nothing behind that a host scene graph would not expect.
     for (GLuint unit = 0; unit < 16; ++unit) if (boundUnits_ & (1u << unit)) glBindSampler(unit,0);
     boundUnits_ = 0;
     glBindVertexArray(0);
+    if (boundProgram_) glUseProgram(0);
     glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
-    glDisable(GL_BLEND);
-    if (auto status = glGetError(); status != GL_NO_ERROR) error("Original passes failed, OpenGL error " + QString::number(status, 16));
+    if (blendState_ != 0) glDisable(GL_BLEND);
 }
 
-void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, int bands) {
+void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, int bands, bool dumping) {
     auto& pass = passes_[index];
     const bool final = index + 1 == passes_.size(), onOutput = pass.into >= 0 && passes_[size_t(pass.into)].output;
     const bool direct = onOutput || (final && pass.into < 0 && !pass.add && !pass.output);
@@ -579,14 +660,21 @@ void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, 
                 target.size = own;
                 attach(target, pass.level);
             } else target = createTarget(own, pass.format, pass.type, pass.levels);
+            boundFramebuffer_ = target.framebuffer;
+            pass.cachedValid = false;
+            checkErrors_ = true;
         }
         // Against an edge of the output the slice ends there too, so its sampler clamps the same.
         target.first = std::clamp(begin - bandMargin,0,height - own.height());
         target.rows = height;
     }
+    if (pass.cached && pass.cachedValid && !pass.program->isDirty() && !dumping) return;
     const auto framebuffer = direct ? destination : target.framebuffer;
     const int first = direct || pass.into >= 0 ? 0 : target.first;
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    if (framebuffer != boundFramebuffer_) {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        boundFramebuffer_ = framebuffer;
+    }
     if (pass.over >= 0) {
         const auto& base = passes_[size_t(pass.over)].into >= 0 ? passes_[size_t(passes_[size_t(pass.over)].into)].target
                                                                 : passes_[size_t(pass.over)].target;
@@ -612,22 +700,53 @@ void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, 
     }
     if (!nothing) {
         glViewport(viewport.x(), viewport.y(), viewport.width(), viewport.height());
-        if (pass.banded == Banded::Rows && bands > 1) { glEnable(GL_SCISSOR_TEST); glScissor(0,begin,dimensions.width(),finish - begin); }
-        if (pass.add) { glEnable(GL_BLEND); glBlendFunc(GL_ONE,GL_ONE); }
-        else glDisable(GL_BLEND);
-        pass.program->bind();
+        bool scissored = false;
+        if (pass.banded == Banded::Rows && bands > 1) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, begin, dimensions.width(), finish - begin);
+            scissored = true;
+        } else if (pass.banded == Banded::Slice && pass.size.width() > 0 && bands > 1) {
+            // Fixed-width slice targets are padded up to bit_ceil for VRAM pooling; skip rows
+            // outside what the next pass reads while staying inside the upstream bandMargin.
+            constexpr int sliceMargin = 2;
+            const int low = std::max(0, begin - sliceMargin - first);
+            const int high = std::min(target.size.height(), finish + sliceMargin - first);
+            if (low > 0 || high < target.size.height()) {
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, low, dimensions.width(), high - low);
+                scissored = true;
+            }
+        }
+        if (pass.add) {
+            if (blendState_ != 1) {
+                if (blendState_ != 2) glEnable(GL_BLEND);
+                glBlendFunc(GL_ONE, GL_ONE);
+                blendState_ = 1;
+            }
+        } else if (blendState_ != 0) {
+            glDisable(GL_BLEND);
+            blendState_ = 0;
+        }
+        pass.program->bind(boundProgram_);
         pass.program->windowOrigin(first);
-        for (const auto& binding : pass.bindings) {
+        for (auto& binding : pass.bindings) {
             GLuint texture = binding.file;
-            QSize sourceSize;
+            QSize sourceSize = binding.fileSize;
             float scale = 1, offset = 0;
-            if (texture) sourceSize = imageSizes_.at(texture);
-            else {
+            if (!texture) {
                 const Target* source = nullptr;
                 if (binding.pass >= 0) source = &passes_[size_t(binding.pass)].target;
-                else if (const auto supplied = suppliedTextures_.find(binding.supplied); supplied != suppliedTextures_.end())
-                    source = &supplied->second;
-                if (!source || source->type != binding.type) error("Missing or incompatible native texture in " + pass.name);
+                else {
+                    source = binding.suppliedTarget;
+                    if (!source) {
+                        if (const auto supplied = suppliedTextures_.find(binding.supplied); supplied != suppliedTextures_.end()) {
+                            source = &supplied->second;
+                            if (source->texture) binding.suppliedTarget = source;
+                        }
+                    }
+                }
+                if (!source || !source->texture || source->type != binding.type)
+                    error("Missing or incompatible native texture in " + pass.name);
                 texture = source->texture;
                 sourceSize = source->size;
                 if (source->rows > sourceSize.height()) {
@@ -638,7 +757,10 @@ void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, 
             pass.program->orientTexture(binding.unit, binding.flip, sourceSize, binding.repeat, scale, offset);
             glActiveTexture(GL_TEXTURE0 + binding.unit);
             glBindTexture(binding.type, texture);
-            glBindSampler(binding.unit, binding.sampler);
+            if (boundSamplers_[binding.unit] != binding.sampler) {
+                glBindSampler(binding.unit, binding.sampler);
+                boundSamplers_[binding.unit] = binding.sampler;
+            }
             boundUnits_ |= 1u << binding.unit;
         }
         switch (pass.geometry) {
@@ -647,21 +769,44 @@ void Renderer::drawPass(size_t index, GLuint destination, QSize size, int band, 
         case Geometry::Sheet:
             if (!meshReady_) error("Original sheet pass has no mesh source");
             glBindVertexArray(meshArray_);
-            glDrawElements(GL_TRIANGLE_STRIP, indexCount_, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(coordinateBytes));
+            if (bands > 1) {
+                const double ndcLow = (-1.0 - viewport.y()) / viewport.height() * 2.0 - 1.0 - 1e-5;
+                const double ndcHigh = (target.size.height() + 1.0 - viewport.y()) / viewport.height() * 2.0 - 1.0 + 1e-5;
+                constexpr GLsizeiptr stripIndices = 128 * 2 + 1;
+                for (int s = 0; s < 127;) {
+                    const float lo = std::min(rowLow_[size_t(s)], rowLow_[size_t(s + 1)]);
+                    const float hi = std::max(rowHigh_[size_t(s)], rowHigh_[size_t(s + 1)]);
+                    if (!(double(hi) >= ndcLow && double(lo) <= ndcHigh)) { ++s; continue; }
+                    const int start = s++;
+                    while (s < 127) {
+                        const float nextLo = std::min(rowLow_[size_t(s)], rowLow_[size_t(s + 1)]);
+                        const float nextHi = std::max(rowHigh_[size_t(s)], rowHigh_[size_t(s + 1)]);
+                        if (!(double(nextHi) >= ndcLow && double(nextLo) <= ndcHigh)) break;
+                        ++s;
+                    }
+                    const auto offset = coordinateBytes + GLsizeiptr(start) * stripIndices * GLsizeiptr(sizeof(uint16_t));
+                    const auto count = GLsizei((s - start) * stripIndices - 1);
+                    glDrawElements(GL_TRIANGLE_STRIP, count, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(offset));
+                }
+            } else {
+                glDrawElements(GL_TRIANGLE_STRIP, indexCount_, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(coordinateBytes));
+            }
             break;
         }
-        glDisable(GL_SCISSOR_TEST);
+        if (scissored) glDisable(GL_SCISSOR_TEST);
     }
     if (pass.mipmaps && band + 1 == bands) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,target.texture);
         glGenerateMipmap(GL_TEXTURE_2D);
     }
-    if (qEnvironmentVariableIsSet("MOYOU_DUMP_PASSES") && (!direct || onOutput)) dump(pass,framebuffer,dimensions);
+    if (pass.cached) pass.cachedValid = true;
+    if (dumping && (!direct || onOutput)) dump(pass,framebuffer,dimensions);
     if (pass.output || (final && !direct)) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER,target.framebuffer);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER,destination);
         glBlitFramebuffer(0,begin - first,size.width(),finish - first,0,begin,size.width(),finish,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        boundFramebuffer_ = ~0u;
     }
 }
 
@@ -678,11 +823,12 @@ void Renderer::dump(const Pass& pass, GLuint framebuffer, QSize size) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer);
     glReadPixels(0,0,size.width(),size.height(),GL_RGBA,GL_FLOAT,pixels.data());
     save(QString("-%1x%2.f32").arg(size.width()).arg(size.height()),pixels.data(),pixels.size() * sizeof(float));
-    save(".vc",pass.program->vertexConstants().data(),pass.program->vertexConstants().size() * sizeof(float));
-    save(".fc",pass.program->fragmentConstants().data(),pass.program->fragmentConstants().size() * sizeof(float));
+    save(".vc",pass.program->vertexConstantsData(),pass.program->vertexConstantsSize() * sizeof(float));
+    save(".fc",pass.program->fragmentConstantsData(),pass.program->fragmentConstantsSize() * sizeof(float));
 }
 
 QImage Renderer::capture(QSize size) {
+    checkErrors_ = true;
     auto target = createTarget(size, GL_RGBA8);
     render(target.framebuffer, size);
     glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
@@ -692,35 +838,8 @@ QImage Renderer::capture(QSize size) {
     return image.flipped(Qt::Vertical);
 }
 
-void Renderer::requestFloat(QSize size) {
-    if (readFence_) error("Previous original float capture was not collected");
-    if (readTarget_.size != size) { destroyTarget(readTarget_); readTarget_ = createTarget(size, GL_RGBA32F); }
-    render(readTarget_.framebuffer, size);
-    if (!readBuffer_) glGenBuffers(1, &readBuffer_);
-    const auto bytes = static_cast<GLsizeiptr>(size.width()) * size.height() * 4 * sizeof(float);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, readBuffer_);
-    glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
-    glBindFramebuffer(GL_FRAMEBUFFER, readTarget_.framebuffer);
-    glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, nullptr);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    readFence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glFlush();
-    readSize_ = size;
-}
-
-std::vector<float> Renderer::collectFloat() {
-    if (!readFence_) error("No original float capture in flight");
-    glClientWaitSync(readFence_, GL_SYNC_FLUSH_COMMANDS_BIT, GLuint64(5) * 1000000000);
-    glDeleteSync(readFence_);
-    readFence_ = nullptr;
-    std::vector<float> pixels(static_cast<size_t>(readSize_.width()) * readSize_.height() * 4);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, readBuffer_);
-    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(pixels.size() * sizeof(float)), pixels.data());
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    return pixels;
-}
-
 std::vector<float> Renderer::captureFloat(QSize size) {
+    checkErrors_ = true;
     auto target = createTarget(size, GL_RGBA32F);
     render(target.framebuffer, size);
     glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);

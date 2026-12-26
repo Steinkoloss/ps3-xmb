@@ -9,7 +9,7 @@ class XmbSimulator;
 struct XmbChannel;
 
 // Live original background for Qt Quick. The CPU/SPU simulation runs on its own
-// thread and context; the original pass graph renders on the scene-graph thread.
+// thread; the original pass graph renders on the scene-graph thread.
 class XmbItem : public QQuickItem {
     Q_OBJECT
     QML_NAMED_ELEMENT(XmbBackground)

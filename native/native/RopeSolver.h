@@ -61,8 +61,16 @@ public:
     // capacity / 2048). Fewer takes effect at once; more fill in as they are emitted.
     void particleAmount(float amount) { amount_ = amount; }
     struct ParticleUniforms {
+        enum VertexIndex {
+            ParticleSize, Transparency, Focus, FocusCurves, FrontFacingQuaternion,
+            NearControl, LifeBoundsMin, LifeBoundsMax, Darkness, Glare, VertexCount
+        };
+        enum FragmentIndex {
+            Color, FragNearControl, FragGlare, Gamma, IridescentExp, FragmentCount
+        };
         Matrix camera{}, lightPack{}, fragmentLightPack{};
-        std::map<std::string, Vector> vertex, fragment;
+        std::array<Vector, VertexCount> vertex{};
+        std::array<Vector, FragmentCount> fragment{};
         unsigned passes = 0;  // bit 0: quads program, bit 1: second program
     };
     // Original draw setup 0x0205c254: uniform values for both particle programs.

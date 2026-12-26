@@ -7,7 +7,6 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLExtraFunctions>
@@ -31,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unistd.h>
 
 // Hand-over between the simulation thread and the scene-graph renderers.
 struct XmbChannel {
@@ -68,12 +68,6 @@ public:
         { std::lock_guard lock(control_->mutex); stop_ = true; }
         control_->wake.notify_all();
         if (thread_.joinable()) thread_.join();
-    }
-    static QSurfaceFormat format() {
-        QSurfaceFormat format;
-        format.setVersion(4,3);
-        format.setProfile(QSurfaceFormat::CoreProfile);
-        return format;
     }
     std::shared_ptr<XmbChannel> channel() const { return channel_; }
     // Subscribers (GUI thread): updated after every frame, told about failures. The
@@ -117,8 +111,6 @@ private:
         channel_->reference = root_.filePath("reference");
         channel_->preset = preset;
         channel_->taken = [control = control_] { { std::lock_guard lock(control->mutex); } control->wake.notify_all(); };
-        surface_.setFormat(format());
-        surface_.create();
     }
     void start() {
         thread_ = std::thread([this, cpu = root_.filePath("cpu"), spline = root_.filePath("spline/original-ls.bin")] { run(cpu,spline); });
@@ -144,10 +136,6 @@ private:
     }
     void run(const QString& cpu, const QString& spline) {
         try {
-            QOpenGLContext context;
-            context.setFormat(format());
-            if (!context.create() || !context.makeCurrent(&surface_))
-                throw std::runtime_error("Cannot create the simulation OpenGL context");
             const double fixed = hour_;
             OriginalSimulation simulation(channel_->shaders,channel_->reference,cpu,spline,channel_->preset,
                 fixed >= 0 ? fixed : LocalClock::hour());
@@ -201,7 +189,6 @@ private:
                 });
                 if (stop_) break;
             }
-            context.doneCurrent();
         } catch (const std::exception& error) {
             fail(QString::fromUtf8(error.what()));
         }
@@ -209,7 +196,6 @@ private:
     std::shared_ptr<XmbChannel> channel_;
     std::shared_ptr<Control> control_;
     QDir root_;
-    QOffscreenSurface surface_;
     std::thread thread_;
     std::mutex items_;
     std::map<XmbItem*, Subscriber> subscribers_;
@@ -308,8 +294,9 @@ private:
             return;
         }
         // Development: touching $XDG_RUNTIME_DIR/ps3-xmb-dump saves each screen's next frame there.
-        const QDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR","/tmp"));
-        if (!QFile::exists(runtime.filePath("ps3-xmb-dump"))) return;
+        static const QDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR","/tmp"));
+        static const QByteArray dumpTrigger = QFile::encodeName(runtime.filePath("ps3-xmb-dump"));
+        if (access(dumpTrigger.constData(), F_OK) != 0) return;
         const auto name = runtime.filePath(QString("ps3-xmb-%1x%2.png").arg(size.width()).arg(size.height()));
         if (QFile::exists(name)) return;
         QImage image(size,QImage::Format_RGBX8888);
@@ -367,6 +354,7 @@ private:
         std::shared_ptr<const OriginalSimulation::Frame> frame;
         SceneFrame scene;
         uint64_t id;
+        bool consumed = false;
         {
             std::lock_guard lock(channel_->mutex);
             if (!display_ && channel_->constants) {
@@ -376,9 +364,9 @@ private:
             }
             id = channel_->frameId;
             if (display_ && id != shown_) { frame = channel_->frame; scene = channel_->scene; }
-            channel_->consumed = std::max(channel_->consumed, id);
+            if (id > channel_->consumed) { channel_->consumed = id; consumed = true; }
         }
-        if (channel_->taken) channel_->taken();
+        if (consumed && channel_->taken) channel_->taken();
         if (!display_) return false;
         if (month != monthShown_ || std::abs(hour - hourShown_) > 1.0 / 3600) {
             display_->setTime(month,hour);

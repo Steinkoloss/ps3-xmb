@@ -1,7 +1,9 @@
 #pragma once
-#include "Renderer.h"
+#include "FfdEvaluator.h"
 #include "RopeSolver.h"
 #include "SurfaceEvaluator.h"
+#include <QSize>
+#include <QString>
 #include <algorithm>
 #include <optional>
 #include <map>
@@ -14,8 +16,7 @@ PresetBlend presetBlend(double hour);
 // Base menu plus preset override. Preset "clock" blends the time-of-day presets at hour (0-24).
 std::map<QString,float> originalMenu(const QString& reference, const QString& preset, const QString& name, double hour = -1);
 
-// Original CPU rope, SPU surface and GPU FFD stages. Owns one OpenGL pass, so the
-// thread that constructs and steps it needs its own current context.
+// Original CPU rope, SPU surface and FFD lattice stages. Runs purely on the CPU without an OpenGL context.
 class OriginalSimulation {
 public:
     struct Frame { std::shared_ptr<const SurfaceEvaluator::Mesh> sheet;  // clip position, normal, 0
@@ -48,13 +49,15 @@ private:
     void requestDeformation(float time);
     void collectDeformation();
     bool deformationPending_ = false;
+    float pendingTime_ = 0;
     std::unique_ptr<RopeSolver> rope_;
     std::unique_ptr<SurfaceEvaluator> surface_;
-    std::unique_ptr<Renderer> ffd_;
+    std::unique_ptr<FfdEvaluator> ffd_;
     std::array<SurfaceEvaluator::Vector,128> lattice_{};
     RopeSolver::Matrix model_{};
     SurfaceEvaluator::Vector scale1_{}, scale2_{}, offset_{};
     std::map<QString,float> hdr_;
+    float exposureValue_ = 1, whiteLevel_ = 1, glareThresh_ = 0;
     uint32_t particles_ = 0, particleLayer_ = 0;
     // Drawn with the next update's sheet (the firmware double-buffers particle vertices too).
     struct Particles { std::vector<float> vertices; RopeSolver::ParticleUniforms uniforms; } nextParticles_;

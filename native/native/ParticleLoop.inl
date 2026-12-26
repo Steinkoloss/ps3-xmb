@@ -32,6 +32,13 @@ inline V fused(V a, V b, V c) {   // a*b + c, rounded once
     return _mm_load_ps(z);
 #endif
 }
+inline float fusedScalar(float a, float b, float c) {
+#ifdef PARTICLE_FUSED
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
+#else
+    return std::fma(a, b, c);
+#endif
+}
 inline V floorLanes(V a) {
 #ifdef PARTICLE_FUSED
     return _mm_floor_ps(a);
@@ -44,9 +51,21 @@ inline V floorLanes(V a) {
 }
 inline V all(float x) { return _mm_set1_ps(x); }
 template <int lane> inline V splat(V v) { return _mm_shuffle_ps(v, v, lane * 0x55); }
-inline V select(V mask, V a, V b) { return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b)); }
+inline V select(V mask, V a, V b) {
+#ifdef PARTICLE_FUSED
+    return _mm_blendv_ps(b, a, mask);
+#else
+    return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b));
+#endif
+}
 inline V bits(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return _mm_castsi128_ps(_mm_setr_epi32(int(x), int(y), int(z), int(w))); }
-inline V withW(V v, float w) { return select(bits(0, 0, 0, ~0u), all(w), v); }
+inline V withW(V v, float w) {
+#ifdef PARTICLE_FUSED
+    return _mm_blend_ps(v, all(w), 8);
+#else
+    return select(bits(0, 0, 0, ~0u), all(w), v);
+#endif
+}
 inline float lane3(V v) { return _mm_cvtss_f32(splat<3>(v)); }
 
 // 0x0202b4f4: columns; y*c1, then x*c0, z*c2, w*c3 fused in that order.
@@ -92,19 +111,32 @@ inline V quatMultiply(V a, V b) {
 }
 
 // 0x02045aa8: q * rsqrt(dot) with one Newton step on the (exact) estimate.
+// Fast path lives inside this target block so GCC inlines it into the AVX2/FMA particle loop.
+inline uint32_t rsqrtEstimate(uint32_t x) {
+    if ((x - 0x00800000u) < 0x7f000000u) [[likely]] {
+        const int32_t exponent = static_cast<int32_t>(x >> 23);
+        const auto mantissa = x & 0x7fffffu;
+        const auto& segment = cellRsqrtSegments[((exponent & 1) << 4) | (mantissa >> 19)];
+        const auto key = (mantissa >> 9) & 0x3ff;
+        return (((380 - exponent) >> 1) << 23) |
+            (segment[0] - ((segment[1] * key) >> 2) - ((segment[2] >> (key & 7)) & 1));
+    }
+    return cellRsqrtEstimate(x, true);
+}
+
 inline V quatNormalize(V q) {
-    alignas(16) float s[4];
-    _mm_store_ps(s, _mm_mul_ps(q, q));
-    const float dot = (s[0] + s[1]) + (s[2] + s[3]);
-    const float estimate = std::bit_cast<float>(cellRsqrtEstimate(std::bit_cast<uint32_t>(dot), true));
-    const V e = _mm_set_ss(estimate);
-    const V error = _mm_xor_ps(fused(e, _mm_set_ss(estimate * dot), _mm_set_ss(-1.0f)), bits(0x80000000u, 0, 0, 0));
-    const float refined = _mm_cvtss_f32(fused(error, _mm_set_ss(estimate * 0.5f), e));
+    const V q2 = _mm_mul_ps(q, q);
+    const V pairs = _mm_add_ps(q2, _mm_shuffle_ps(q2, q2, _MM_SHUFFLE(3, 3, 1, 1)));
+    const float dot = _mm_cvtss_f32(_mm_add_ss(pairs, _mm_movehl_ps(pairs, pairs)));
+    const float estimate = std::bit_cast<float>(rsqrtEstimate(std::bit_cast<uint32_t>(dot)));
+    const float error = -fusedScalar(estimate, estimate * dot, -1.0f);
+    const float refined = fusedScalar(error, estimate * 0.5f, estimate);
     return _mm_mul_ps(q, all(refined == refined ? refined : estimate));
 }
 
-// 0x0205d674: truncating float -> half, flushed below 2^-14 and to infinity above 2^15.
-inline void storeHalves(uint8_t* p, V value) {
+// 0x0205d674: truncating float -> half, flushed below 2^-14 and to infinity above 2^15,
+// followed by 8 zero bytes for the unused previous-position attribute.
+inline void storeHalvesAndZero(uint8_t* p, V value) {
     const __m128i x = _mm_castps_si128(value), e = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xff));
     const __m128i bias = _mm_set1_epi32(0x70);
     __m128i h = _mm_or_si128(_mm_slli_epi32(_mm_sub_epi32(e, bias), 10), _mm_and_si128(_mm_srli_epi32(x, 13), _mm_set1_epi32(0x3ff)));
@@ -112,9 +144,16 @@ inline void storeHalves(uint8_t* p, V value) {
     const __m128i huge = _mm_cmpgt_epi32(e, _mm_set1_epi32(0x8e));
     h = _mm_or_si128(_mm_and_si128(huge, _mm_set1_epi32(0x7c00)), _mm_andnot_si128(huge, h));
     h = _mm_or_si128(_mm_and_si128(h, _mm_set1_epi32(0x7fff)), _mm_and_si128(_mm_srli_epi32(x, 16), _mm_set1_epi32(0x8000)));
+#ifdef PARTICLE_FUSED
+    // Packs the 4 big-endian halfs into bytes 0..7 and zeroes bytes 8..15 in one shuffle.
+    const __m128i packed = _mm_shuffle_epi8(h, _mm_setr_epi8(1,0, 5,4, 9,8, 13,12, -1,-1,-1,-1,-1,-1,-1,-1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(p), packed);
+#else
     alignas(16) uint32_t words[4];
     _mm_store_si128(reinterpret_cast<__m128i*>(words), h);
     for (int i = 0; i < 4; ++i) { const uint16_t half = __builtin_bswap16(uint16_t(words[i])); std::memcpy(p + i * 2, &half, 2); }
+    std::memset(p + 8, 0, 8);
+#endif
 }
 
 // 0x020586f8: Park-Miller step, mantissa into [2,4), minus 3.
@@ -123,14 +162,8 @@ inline float lcg(uint32_t& state) {
     return std::bit_cast<float>(((state >> 9) & 0x7fffffu) | 0x40000000u) - 3.0f;
 }
 
-void run(ParticleLoop& loop) {
-    // The flow map's texels as floats (signed bytes / 127).
-    alignas(16) float map[particleMapTexels][4];
-    const int32_t used = std::min<int32_t>(particleMapTexels, loop.most[1] * loop.width + loop.most[0] + 1);
-    for (int32_t i = 0; i < used; ++i) {
-        for (int c = 0; c < 3; ++c) map[i][c] = float(loop.map[i * 3 + c]) * 0.007874015718698502f;
-        map[i][3] = 0.0f;
-    }
+template <bool MapZero, bool IdentitySwirl>
+void runLoop(ParticleLoop& loop, const float (*map)[4]) {
     V toFlow[4], fromFlow[4], swirl[4];
     for (int i = 0; i < 4; ++i) {
         toFlow[i] = _mm_load_ps(loop.toFlow + i * 4); fromFlow[i] = _mm_load_ps(loop.fromFlow + i * 4); swirl[i] = _mm_load_ps(loop.swirl + i * 4);
@@ -138,36 +171,69 @@ void run(ParticleLoop& loop) {
     const V base = _mm_load_ps(loop.base), drag = _mm_load_ps(loop.drag), bias = _mm_load_ps(loop.bias), step = _mm_load_ps(loop.step);
     const V inverse = _mm_load_ps(loop.inverse), pivot = _mm_load_ps(loop.pivot), lower = _mm_load_ps(loop.lower), upper = _mm_load_ps(loop.upper);
     const V mapScale = _mm_load_ps(loop.mapScale), brownian = all(loop.brownian), flowScale = all(loop.flowScale), spin = all(loop.spin);
+    const V zeroFlowScaled = _mm_mul_ps(transform(fromFlow, _mm_setzero_ps()), flowScale);
     const V rates = _mm_setr_ps(0.3700000047683716f, 0.17000000178813934f, 0.3100000023841858f, 0.3100000023841858f);
+#ifdef PARTICLE_FUSED
+    __m128i vseeds = _mm_setr_epi32(int(0x98756161u), int(0x21324889u), int(0x82181158u), 0);
+    const __m128i mulLcg = _mm_set1_epi32(16807);
+    const __m128i mantMask = _mm_set1_epi32(0x7fffff);
+    const __m128i expTwo = _mm_set1_epi32(0x40000000);
+    const V xyzMask = bits(~0u, ~0u, ~0u, 0);
+#else
     uint32_t seeds[3] = {0x98756161u, 0x21324889u, 0x82181158u};
+#endif
+    const uint32_t deadBits = __builtin_bswap32(std::bit_cast<uint32_t>(-666.0f));
+    const uint32_t count = loop.count;
+    uint8_t* const records = loop.records;
+    uint8_t* const freeList = loop.freeList;
+    uint32_t freeCount = loop.freeCount, written = loop.written;
+    bool any = loop.any;
     uint8_t* out = loop.output;
     const auto texel = [&](int32_t x, int32_t y) {
         x = std::max(std::min(x, loop.most[0]), loop.least[0]);
         y = std::max(std::min(y, loop.most[1]), loop.least[1]);
         return _mm_load_ps(map[y * loop.width + x]);
     };
-    for (uint32_t i = 0; i < loop.count; ++i) {
-        uint8_t* record = loop.records + size_t(i) * 0x30;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t* record = records + size_t(i) * 0x30;
+        uint32_t ageBits;
+        std::memcpy(&ageBits, record + 12, 4);
+        if (ageBits == deadBits) continue;
         const V stored = load(record);
-        if (lane3(stored) == -666.0f) continue;
-        loop.any = true;
+        any = true;
         const V position = withW(stored, 1.0f);
-        // 0x0205cf30: bilinear flow-map texel around the scaled position.
-        const V at = _mm_sub_ps(_mm_mul_ps(mapScale, transform(toFlow, position)), all(0.5f));
-        const V cell = floorLanes(at), fraction = _mm_sub_ps(at, cell);
-        const __m128i cells = _mm_cvttps_epi32(cell);
-        const int32_t x = _mm_cvtsi128_si32(cells), y = _mm_cvtsi128_si32(_mm_shuffle_epi32(cells, 0x55));
-        const auto around = [&](int k) { return texel(int32_t(uint32_t(x) + uint32_t(loop.neighbour[k][0])), int32_t(uint32_t(y) + uint32_t(loop.neighbour[k][1]))); };
-        const V s0 = texel(x, y), s1 = around(0), s2 = around(1), s3 = around(2);
-        const V fx = splat<0>(fraction), fy = splat<1>(fraction);
-        const V a = _mm_add_ps(s0, _mm_mul_ps(_mm_sub_ps(s1, s0), fx)), b = _mm_add_ps(s2, _mm_mul_ps(_mm_sub_ps(s3, s2), fx));
-        const V flow = transform(fromFlow, withW(_mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), fy)), 0.0f));
+        V flowTerm;
+        if constexpr (MapZero) {
+            flowTerm = zeroFlowScaled;
+        } else {
+            // 0x0205cf30: bilinear flow-map texel around the scaled position.
+            const V at = _mm_sub_ps(_mm_mul_ps(mapScale, transform(toFlow, position)), all(0.5f));
+            const V cell = floorLanes(at), fraction = _mm_sub_ps(at, cell);
+            const __m128i cells = _mm_cvttps_epi32(cell);
+            const int32_t x = _mm_cvtsi128_si32(cells), y = _mm_cvtsi128_si32(_mm_shuffle_epi32(cells, 0x55));
+            const auto around = [&](int k) { return texel(int32_t(uint32_t(x) + uint32_t(loop.neighbour[k][0])), int32_t(uint32_t(y) + uint32_t(loop.neighbour[k][1]))); };
+            const V s0 = texel(x, y), s1 = around(0), s2 = around(1), s3 = around(2);
+            const V fx = splat<0>(fraction), fy = splat<1>(fraction);
+            const V a = _mm_add_ps(s0, _mm_mul_ps(_mm_sub_ps(s1, s0), fx)), b = _mm_add_ps(s2, _mm_mul_ps(_mm_sub_ps(s3, s2), fx));
+            const V flow = transform(fromFlow, withW(_mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), fy)), 0.0f));
+            flowTerm = _mm_mul_ps(flow, flowScale);
+        }
 
+#ifdef PARTICLE_FUSED
+        vseeds = _mm_mullo_epi32(vseeds, mulLcg);
+        const __m128i mant = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(vseeds, 9), mantMask), expTwo);
+        const V random = _mm_and_ps(_mm_sub_ps(_mm_castsi128_ps(mant), all(3.0f)), xyzMask);
+#else
         const float r0 = lcg(seeds[0]), r1 = lcg(seeds[1]), r2 = lcg(seeds[2]);
         const V random = _mm_setr_ps(r0, r1, r2, 0.0f);
-        const V acceleration = withW(_mm_add_ps(_mm_add_ps(_mm_mul_ps(random, brownian), bias), _mm_mul_ps(flow, flowScale)), 0.0f);
+#endif
+        const V acceleration = withW(_mm_add_ps(_mm_add_ps(_mm_mul_ps(random, brownian), bias), flowTerm), 0.0f);
         const V force = _mm_add_ps(base, acceleration);
-        const V turn = _mm_sub_ps(_mm_add_ps(pivot, transform(swirl, _mm_sub_ps(position, pivot))), position);
+        const V relative = _mm_sub_ps(position, pivot);
+        V rotated;
+        if constexpr (IdentitySwirl) rotated = _mm_add_ps(relative, _mm_setzero_ps());
+        else rotated = transform(swirl, relative);
+        const V turn = _mm_sub_ps(_mm_add_ps(pivot, rotated), position);
         V v = _mm_add_ps(_mm_mul_ps(turn, inverse), load(record + 0x10));
         v = _mm_add_ps(_mm_mul_ps(_mm_sub_ps(force, _mm_mul_ps(drag, v)), step), v);
         store(record + 0x10, v);
@@ -192,9 +258,9 @@ void run(ParticleLoop& loop) {
         if (!(0.9999899864196777f > age) || (within & 7) != 7) {
             // 0x0205bb54: free-list push (sys+0x1310), then mark dead.
             if (age != -666.0f) {
-                const uint32_t index = __builtin_bswap32(i), dead = __builtin_bswap32(std::bit_cast<uint32_t>(-666.0f));
-                std::memcpy(loop.freeList + size_t(loop.freeCount++) * 4, &index, 4);
-                std::memcpy(record + 12, &dead, 4);
+                const uint32_t index = __builtin_bswap32(i);
+                std::memcpy(freeList + size_t(freeCount++) * 4, &index, 4);
+                std::memcpy(record + 12, &deadBits, 4);
             }
             continue;
         }
@@ -202,11 +268,34 @@ void run(ParticleLoop& loop) {
         float late = age - 0.9399999976158142f;
         if (!(late >= 0.0f)) late = 0.0f;
         const float grow = early * 50.0f;
-        const V size = fused(_mm_set_ss(late * -16.66666603088379f), _mm_set_ss(grow), _mm_set_ss(grow));
-        store(out, withW(moved, _mm_cvtss_f32(size)));
-        storeHalves(out + 0x10, q);
-        std::memset(out + 0x18, 0, 8);
+        const float size = fusedScalar(late * -16.66666603088379f, grow, grow);
+        store(out, withW(moved, size));
+        storeHalvesAndZero(out + 0x10, q);
         out += 0x20;
-        ++loop.written;
+        ++written;
     }
+    loop.freeCount = freeCount;
+    loop.written = written;
+    loop.any = any;
+}
+
+void run(ParticleLoop& loop) {
+    const int32_t used = std::min<int32_t>(particleMapTexels, loop.most[1] * loop.width + loop.most[0] + 1);
+    uint8_t mapAny = 0;
+    for (int32_t i = 0; i < used * 3; ++i) mapAny |= uint8_t(loop.map[i]);
+    // Exact bitwise identity matrix (1 on diagonal, +0 elsewhere).
+    static constexpr float id[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const bool identitySwirl = std::memcmp(loop.swirl, id, sizeof id) == 0;
+    if (!mapAny) {
+        if (identitySwirl) runLoop<true, true>(loop, nullptr);
+        else runLoop<true, false>(loop, nullptr);
+        return;
+    }
+    alignas(16) float map[particleMapTexels][4];
+    for (int32_t i = 0; i < used; ++i) {
+        for (int c = 0; c < 3; ++c) map[i][c] = float(loop.map[i * 3 + c]) * 0.007874015718698502f;
+        map[i][3] = 0.0f;
+    }
+    if (identitySwirl) runLoop<false, true>(loop, map);
+    else runLoop<false, false>(loop, map);
 }

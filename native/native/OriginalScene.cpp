@@ -95,7 +95,8 @@ void OriginalDisplay::build() {
         {"0",monthPath("rgb",month)},{"1",monthPath("rgb",month%12+1)},
         {"2",monthPath("night",month)},{"3",monthPath("night",month%12+1)}});
     // 64x32, with texture v running up the screen like the composition's quad.
-    bg["width"] = 64; bg["height"] = 32; bg["format"] = "rgba16f"; bg["bottomUp"] = true;
+    // Static between time/menu/crop changes, so cached in its target across frames.
+    bg["width"] = 64; bg["height"] = 32; bg["format"] = "rgba16f"; bg["bottomUp"] = true; bg["cached"] = true;
     // Folds of the sheet add up (ONE/ONE); the encode table splits the value over red and green.
     // The composition reads nothing but those two.
     QJsonObject sheet = {{"name","ribbon"},{"geometry","sheet"},{"blend","add"},{"format","rg8"},{"banded","slice"},
@@ -135,9 +136,11 @@ void OriginalDisplay::build() {
     source["areaSampled"] = true;
     source["width"] = 128; source["height"] = 64; source["format"] = "rgba16f"; source["mipmaps"] = true; source["banded"] = "rows";
     passes.append(source);
-    for (unsigned level = 0; level < 6; ++level) {
-        const auto horizontal = QString("glare-x-%1").arg(level), vertical = QString("glare-y-%1").arg(level);
-        for (unsigned axis = 0; axis < 2; ++axis) {
+    // Run all six horizontal blurs before all six vertical blurs: the six levels are
+    // independent on each axis, so this removes five GPU read-after-write cache flushes.
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        for (unsigned level = 0; level < 6; ++level) {
+            const auto horizontal = QString("glare-x-%1").arg(level), vertical = QString("glare-y-%1").arg(level);
             QJsonObject uniforms{{"_ModelviewProjection",identity()},
                 {"_Offset",QJsonArray{axis == 0 ? double(1u << level)/128 : 0,axis == 1 ? double(1u << level)/64 : 0}}};
             for (unsigned tap = 0; tap < 8; ++tap) {
@@ -190,8 +193,15 @@ void OriginalDisplay::build() {
                 {"wrapS","mirror"},{"wrapT","mirror"}}}}}});
     display_ = std::make_unique<Renderer>(shaders,graph(passes),reference_);
     display_->particleScale(sparkles_);
-    for (int i = 0; i < 4; ++i) colours_[i] = display_->parameter("composition",QString("_Colour%1").arg(i + 1));
+    for (int i = 0; i < 4; ++i) {
+        colours_[i] = display_->parameter("composition",QString("_Colour%1").arg(i + 1));
+        const auto prefix = QString::number(i + 1);
+        gradient_[i][0] = background_.at(prefix + "RED");
+        gradient_[i][1] = background_.at(prefix + "GREEN");
+        gradient_[i][2] = background_.at(prefix + "BLUE");
+    }
     texel_ = display_->parameter("composition","_ScreenSizeRecip");
+    using PU = RopeSolver::ParticleUniforms;
     for (int second = 0; second < 2; ++second) {
         const QString program = second ? "particles_second" : "particles_quads";
         auto& p = particles_[second];
@@ -201,15 +211,19 @@ void OriginalDisplay::build() {
         for (int row = 0; row < 4; ++row) p.lightRows[row] = display_->parameter(program,QString("_LightPack[%1]").arg(row));
         p.vectors.clear();
         // Same-named parameters can exist in both stages with different values.
-        for (const auto& [name, count] : std::initializer_list<std::pair<const char*, int>>{{"_ParticleSize",3},
-                {"_Transparency",2},{"_Focus",4},{"_FocusCurves",3},{"_FrontFacingQuaternion",4},
-                {"_LifeBoundsMin",3},{"_LifeBoundsMax",3},{"_Darkness",2},{second ? "_Glare" : "_NearControl",4}})
-            p.vectors.push_back({display_->parameter(program,name,1),name,count,false});
-        for (const auto& [name, count] : std::initializer_list<std::pair<const char*, int>>{
-                {second ? "_Glare" : "_NearControl",4},{"_Color",3},{"_IridescentExp",1},{"_Gamma",1}})
-            p.vectors.push_back({display_->parameter(program,name,2),name,count,true});
+        for (const auto& [name, idx, count] : std::initializer_list<std::tuple<const char*, int, int>>{
+                {"_ParticleSize",PU::ParticleSize,3},{"_Transparency",PU::Transparency,2},{"_Focus",PU::Focus,4},
+                {"_FocusCurves",PU::FocusCurves,3},{"_FrontFacingQuaternion",PU::FrontFacingQuaternion,4},
+                {"_LifeBoundsMin",PU::LifeBoundsMin,3},{"_LifeBoundsMax",PU::LifeBoundsMax,3},
+                {"_Darkness",PU::Darkness,2},{second ? "_Glare" : "_NearControl",second ? PU::Glare : PU::NearControl,4}})
+            p.vectors.push_back({display_->parameter(program,name,1),idx,count,false});
+        for (const auto& [name, idx, count] : std::initializer_list<std::tuple<const char*, int, int>>{
+                {second ? "_Glare" : "_NearControl",second ? PU::FragGlare : PU::FragNearControl,4},
+                {"_Color",PU::Color,3},{"_IridescentExp",PU::IridescentExp,1},{"_Gamma",PU::Gamma,1}})
+            p.vectors.push_back({display_->parameter(program,name,2),idx,count,true});
     }
     exposure_.reset();
+    backgroundCrop_ = QRectF();
     display_->meshCoordinates(sheetCoordinates());
     const auto& textures = constants_.textures;
     display_->texture("stripes",QSize(textures[0].width,textures[0].height),textures[0].rgba.data());
@@ -223,6 +237,12 @@ void OriginalDisplay::applyMenus(const OriginalSimulation::Frame& frame) {
     if (preset_ != "clock" || frame.menuHour < 0) return;
     line_ = originalMenu(reference_,preset_,"LINE1",frame.menuHour);
     background_ = originalMenu(reference_,preset_,"BACKGROUND",frame.menuHour);
+    for (int i = 0; i < 4; ++i) {
+        const auto prefix = QString::number(i + 1);
+        gradient_[i][0] = background_.at(prefix + "RED");
+        gradient_[i][1] = background_.at(prefix + "GREEN");
+        gradient_[i][2] = background_.at(prefix + "BLUE");
+    }
     hdr_ = originalMenu(reference_,preset_,"HDR",frame.menuHour);
     constants_.glare = frame.glare;
     display_->uniform("background","_NightBrightness",QJsonArray{background_.at("NIGHTWHITBIAS")});
@@ -272,17 +292,18 @@ void OriginalDisplay::show(const OriginalSimulation::Frame& frame, QSize size) {
     }
     const bool cropped = viewport != QRectF(0,0,1,1);
     display_->geometryViewport(viewport);
-    display_->quadRect("background",cropped ? viewport : QRectF());
+    const QRectF bgCrop = cropped ? viewport : QRectF();
+    if (bgCrop != backgroundCrop_) {
+        display_->quadRect(QStringLiteral("background"), bgCrop);
+        backgroundCrop_ = bgCrop;
+    }
     // Colour 1 to 2 runs up the canvas, 3 to 4 across it; this target shows part of both ramps.
     const std::array<float,4> ends{float(1 - viewport.bottom()),float(1 - viewport.top()),float(viewport.left()),float(viewport.right())};
     for (int i = 0; i < 4; ++i) {
-        const auto from = QString::number(i / 2 * 2 + 1), to = QString::number(i / 2 * 2 + 2);
+        const int from = i / 2 * 2, to = from + 1;
         float colour[4] = {0,0,0,1};
-        for (int c = 0; c < 3; ++c) {
-            const auto* channel = c == 0 ? "RED" : c == 1 ? "GREEN" : "BLUE";
-            const float start = background_.at(from + channel);
-            colour[c] = start + ends[i] * (background_.at(to + channel) - start);
-        }
+        for (int c = 0; c < 3; ++c)
+            colour[c] = gradient_[from][c] + ends[i] * (gradient_[to][c] - gradient_[from][c]);
         display_->set(colours_[i],colour,4);
     }
     const float texel[2] = {1.0f / size.width(),1.0f / size.height()};
@@ -292,7 +313,7 @@ void OriginalDisplay::show(const OriginalSimulation::Frame& frame, QSize size) {
         for (unsigned i = 0; i < 2; ++i) display_->texture(QString("exposure%1").arg(i),QSize(128,128),(*frame.exposure)[i].data(),true,true);
         exposure_ = frame.exposure;
     }
-    display_->texture("noise",QSize(32,32),frame.noise.rgba.data(),false,true);
+    display_->texture(QStringLiteral("noise"),QSize(32,32),frame.noise.rgba.data(),false,true);
     display_->particles(frame.particles);
     if (frame.particles.empty()) return;
     const auto& u = frame.particleUniforms;
@@ -307,7 +328,7 @@ void OriginalDisplay::show(const OriginalSimulation::Frame& frame, QSize size) {
         display_->set(p.lightPack,pack.data(),16);
         for (int row = 0; row < 4; ++row) display_->set(p.lightRows[row],light.data() + row * 4,4);
         for (const auto& vector : p.vectors)
-            display_->set(vector.parameter,(vector.fragment ? u.fragment : u.vertex).at(vector.name).data(),vector.count);
+            display_->set(vector.parameter,(vector.fragment ? u.fragment[vector.index] : u.vertex[vector.index]).data(),vector.count);
     }
 }
 

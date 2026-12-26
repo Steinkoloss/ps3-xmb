@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include "OriginalSimulation.h"
+#include "Renderer.h"
 
 // The original background, ribbon, composition and glare pass graph.
 class OriginalDisplay {
@@ -41,12 +42,14 @@ private:
     double aspect_ = 1;
     std::unique_ptr<Renderer> display_;
     // Per-frame parameters, resolved by build().
-    struct Vector { Renderer::Parameter parameter; std::string name; int count; bool fragment; };
+    struct Vector { Renderer::Parameter parameter; int index; int count; bool fragment; };
     struct ParticleParameters { Renderer::Parameter projection, view, lightPack; std::array<Renderer::Parameter,4> lightRows; std::vector<Vector> vectors; };
     std::array<Renderer::Parameter,4> colours_;
+    float gradient_[4][3]{};   // 1..4 RGB from background_ menu (cached to avoid per-frame map/QString lookups)
     Renderer::Parameter texel_;
     std::array<ParticleParameters,2> particles_;
     decltype(OriginalSimulation::Frame::exposure) exposure_;   // tables the textures hold
+    QRectF backgroundCrop_;
 };
 
 // Simulation and display sharing one context and thread (preview and captures).

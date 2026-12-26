@@ -57,8 +57,12 @@ std::map<QString,float> originalMenu(const QString& reference, const QString& pr
 OriginalSimulation::OriginalSimulation(const QString& shaders, const QString& reference, const QString& cpu,
                                        const QString& spline, const QString& preset, double hour) :
     reference_(reference), preset_(preset), menuHour_(hour) {
+    (void)shaders;
     const auto line = originalMenu(reference,preset,"LINE1",hour);
     hdr_ = originalMenu(reference,preset,"HDR",hour);
+    exposureValue_ = hdr_.at("EXPOSURE");
+    whiteLevel_ = hdr_.at("WHITELEVEL");
+    glareThresh_ = hdr_.at("GLARETHRESH");
     rope_ = std::make_unique<RopeSolver>(QDir(cpu).filePath("renderer-image.bin").toStdString(),
         QDir(cpu).filePath("math-image.bin").toStdString());
     for (const auto* key : {"DAMPING","LENGTH","TENSION","SPACING","THINNESS","BRIGHTNESS","MIPMAPBIAS",
@@ -76,17 +80,8 @@ OriginalSimulation::OriginalSimulation(const QString& shaders, const QString& re
     }
     scale1_[3] = scale2_[3] = offset_[3] = 1;
     surface_ = std::make_unique<SurfaceEvaluator>(spline.toStdString());
-    const QJsonObject uniforms{{"_MVM",QJsonArray{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}},
-        {"_Colour1",QJsonArray{1,1,1,1}},{"_Colour2",QJsonArray{1,1,1,1}},{"_Time",QJsonArray{0}}};
-    const QJsonObject ffdPass{{"name","deformation"},{"vertex","lines/lib/moyou/background.vpo"},
-        {"fragment",QString("lines/lib/moyou/ffd_shader%1.fpo").arg(int(line.at("FFDSHADER")))},
-        {"uniforms",uniforms},{"textures",QJsonObject{{"0",QJsonObject{{"native","uvw"}}}}}};
-    ffd_ = std::make_unique<Renderer>(shaders,
-        QJsonObject{{"schema","moyou.render-graph.v1"},{"passes",QJsonArray{ffdPass}}},reference);
-    std::array<SurfaceEvaluator::Vector,128> uvw;
-    for (unsigned z = 0; z < 4; ++z) for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 8; ++x)
-        uvw[(z * 4 + y) * 8 + x] = {float(x) * 0.125f,float(y) * 0.25f,float(z) * 0.25f,0};
-    ffd_->texture("uvw",QSize(128,1),uvw.data(),true);
+    ffd_ = std::make_unique<FfdEvaluator>(QDir(reference).filePath(
+        QString("lines/lib/moyou/ffd_shader%1.fpo").arg(int(line.at("FFDSHADER")))).toStdString());
     deformation(0);
     const auto particleMenu = [&](const QString& name) {
         std::map<std::string,float> values;
@@ -106,6 +101,9 @@ OriginalSimulation::OriginalSimulation(const QString& shaders, const QString& re
 void OriginalSimulation::applyMenus(double hour) {
     const auto line = originalMenu(reference_,preset_,"LINE1",hour);
     hdr_ = originalMenu(reference_,preset_,"HDR",hour);
+    exposureValue_ = hdr_.at("EXPOSURE");
+    whiteLevel_ = hdr_.at("WHITELEVEL");
+    glareThresh_ = hdr_.at("GLARETHRESH");
     for (const auto* key : {"SPACING","THINNESS","BRIGHTNESS","MIPMAPBIAS","FRESNEL","FALLOFF","PERTURBATION","FFDPARAM1"})
         rope_->parameter(key, line.at(key));
     model_ = rope_->modelMatrix({line.at("POSX"),line.at("POSY"),line.at("POSZ"),1},
@@ -134,18 +132,15 @@ void OriginalSimulation::deformation(float time) {
     collectDeformation();
 }
 
-// The FFD lattice for the next update is read back asynchronously: requested at the end
-// of one step, collected at the start of the next, so the GPU does not stall the CPU.
+// Keep the one-step FFD timing of the original GPU readback pipeline.
 void OriginalSimulation::requestDeformation(float time) {
-    ffd_->uniform("deformation","_Time",QJsonArray{time});
-    ffd_->requestFloat(QSize(128,1));
+    pendingTime_ = time;
     deformationPending_ = true;
 }
 
 void OriginalSimulation::collectDeformation() {
     if (!deformationPending_) return;
-    const auto values = ffd_->collectFloat();
-    for (unsigned n = 0; n < 128; ++n) for (unsigned c = 0; c < 4; ++c) lattice_[n][c] = values[n * 4 + c];
+    ffd_->evaluate(pendingTime_, lattice_);
     deformationPending_ = false;
 }
 
@@ -203,7 +198,10 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     // Particles emit from the world-space ribbon: inverse camera projection of the clip-space mesh.
     RopeSolver::Matrix columns;
     std::copy_n(projection.inverted().constData(),16,columns.begin());
-    if (updates < 2) {
+    if (updates == 1) {
+        frame.particles = std::move(nextParticles_.vertices);
+        frame.particleUniforms = std::move(nextParticles_.uniforms);
+    } else if (updates < 1) {
         frame.particles = nextParticles_.vertices;
         frame.particleUniforms = nextParticles_.uniforms;
     }
@@ -232,8 +230,9 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     if (pushing) rope_->nudgeParticles(particles_,particleClip,push[0],push[1],push[2],push[3],aspect,0.18f,0.6f);
     // Development: MOYOU_PARTICLE_DUMP=<path> writes the system and layer for comparison
     // with a running console/emulator (overwritten every frame).
-    if (const char* dump = std::getenv("MOYOU_PARTICLE_DUMP")) {
-        QFile file(dump);
+    static const char* const particleDump = std::getenv("MOYOU_PARTICLE_DUMP");
+    if (particleDump) {
+        QFile file(particleDump);
         if (file.open(QIODevice::WriteOnly)) {
             const auto put = [&](uint32_t address, uint32_t size) {
                 const auto bytes = rope_->guestBytes(address,size);
@@ -252,7 +251,7 @@ OriginalSimulation::Frame OriginalSimulation::step(double seconds, QSize size) {
     frame.menus = menus_;
     frame.menuHour = menuHour_;
     frame.glare = constants_.glare;
-    auto exposure = rope_->exposure(hdr_.at("EXPOSURE"),hdr_.at("WHITELEVEL"),hdr_.at("GLARETHRESH"),1,1.0f/255);
+    auto exposure = rope_->exposure(exposureValue_,whiteLevel_,glareThresh_,1,1.0f/255);
     frame.exposure = std::move(exposure.rgba);
     frame.noise = std::move(exposure.noise);
     requestDeformation(rope_->time() * 10.0f);
