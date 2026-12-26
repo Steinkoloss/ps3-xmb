@@ -1,5 +1,5 @@
 #pragma once
-#include <QQuickFramebufferObject>
+#include <QQuickItem>
 #include <QtQml/qqmlregistration.h>
 #include <memory>
 #include <mutex>
@@ -10,7 +10,7 @@ struct XmbChannel;
 
 // Live original background for Qt Quick. The CPU/SPU simulation runs on its own
 // thread and context; the original pass graph renders on the scene-graph thread.
-class XmbItem : public QQuickFramebufferObject {
+class XmbItem : public QQuickItem {
     Q_OBJECT
     QML_NAMED_ELEMENT(XmbBackground)
     // Directory with shaders/, reference/, cpu/ and spline/original-ls.bin.
@@ -34,11 +34,14 @@ class XmbItem : public QQuickFramebufferObject {
     Q_PROPERTY(double sparkleAmount READ sparkleAmount WRITE setSparkleAmount NOTIFY sparkleAmountChanged)
     // Sparkle intensity: 1 is the console's, 0 draws none, up to 2.
     Q_PROPERTY(double sparkles READ sparkles WRITE setSparkles NOTIFY sparklesChanged)
+    // Set where the item is a desktop window's wallpaper: a window that is not shown yet then
+    // gets no depth and stencil buffer (5 bytes per pixel of video memory). Qt Quick does not
+    // use the depth buffer around this item, and the stencil buffer only to clip rotated items.
+    Q_PROPERTY(bool trimWindow MEMBER trimWindow_)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
 public:
     explicit XmbItem(QQuickItem* parent = nullptr);
     ~XmbItem() override;
-    Renderer* createRenderer() const override;
 
     QString dataDirectory() const { return dataDirectory_; }
     void setDataDirectory(const QString& directory);
@@ -92,7 +95,7 @@ private:
     QString dataDirectory_, preset_, error_;
     int month_ = 0;
     double hour_ = -1;
-    bool running_ = true;
+    bool running_ = true, trimWindow_ = false;
     int frameRate_ = 60;
     QString sceneAxis_ = QStringLiteral("auto");
     bool cursor_ = true;

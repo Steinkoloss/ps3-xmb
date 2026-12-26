@@ -10,10 +10,14 @@
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
-#include <QOpenGLFunctions>
+#include <QOpenGLExtraFunctions>
+#include <QOpenGLShaderProgram>
 #include <QQuickOpenGLUtils>
+#include <QQuickGraphicsConfiguration>
 #include <QQuickWindow>
-#include <QSGSimpleTextureNode>
+#include <QSGRendererInterface>
+#include <QSGRenderNode>
+#include <QVector2D>
 #include <QScreen>
 #include <QGuiApplication>
 #include <QStandardPaths>
@@ -219,10 +223,13 @@ private:
 };
 
 namespace {
-class XmbRenderer final : public QQuickFramebufferObject::Renderer {
+// Draws the picture as part of the window's own frame. A wallpaper covers its window, so the passes
+// draw straight into the window's buffer, which saves a screen-sized texture; faded, scaled or
+// clipped (Plasma's edit mode, changing wallpapers) it goes through one.
+class XmbNode final : public QSGRenderNode {
 public:
-    void synchronize(QQuickFramebufferObject* object) override {
-        auto item = static_cast<XmbItem*>(object);
+    ~XmbNode() override { releaseResources(); }
+    void synchronize(XmbItem* item) {
         auto channel = item->channel();
         if (channel != channel_) { channel_ = std::move(channel); display_.reset(); shown_ = 0; failed_ = false; }
         month_ = item->month();
@@ -230,39 +237,131 @@ public:
         sparkles_ = float(item->sparkles());
         area_ = item->desktopArea();
         running_ = item->running();
+        rect_ = QRectF(QPointF(),item->size());
+        pixels_ = (item->size() * item->window()->effectiveDevicePixelRatio()).toSize().expandedTo(QSize(1,1));
+        stale_ = true;
+        markDirty(QSGNode::DirtyMaterial);
     }
-    QOpenGLFramebufferObject* createFramebufferObject(const QSize& size) override {
-        QOpenGLFramebufferObjectFormat format;
-        format.setInternalTextureFormat(GL_RGBA8);
-        return new QOpenGLFramebufferObject(size,format);
+    QRectF rect() const override { return rect_; }
+    RenderingFlags flags() const override { return BoundedRectRendering | OpaqueRendering; }
+    StateFlags changedStates() const override {
+        return DepthState | StencilState | ScissorState | ColorState | BlendState | CullState | ViewportState | RenderTargetState;
     }
-    void render() override {
-        auto& gl = *QOpenGLContext::currentContext()->functions();
-        const auto size = framebufferObject()->size();
+    void render(const RenderState* state) override {
+        auto& gl = *QOpenGLContext::currentContext()->extraFunctions();
+        // What Qt Quick is drawing into: the window, or a layer's texture.
+        GLint framebuffer = 0, samples = 0, viewport[4] = {};
+        gl.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&framebuffer);
+        gl.glGetIntegerv(GL_SAMPLES,&samples);
+        gl.glGetIntegerv(GL_VIEWPORT,viewport);
+        const QSize target(viewport[2],viewport[3]);
+        if (samples <= 1 && !viewport[0] && !viewport[1] && coversTarget(state,target)) {
+            paint(gl,GLuint(framebuffer),target);
+            stale_ = true;
+            if (texture_ && ++direct_ > 120) texture_.reset();   // the effect is over
+        } else {
+            direct_ = 0;
+            if (!texture_ || texture_->size() != pixels_) {
+                texture_ = std::make_unique<QOpenGLFramebufferObject>(pixels_,QOpenGLFramebufferObject::NoAttachment,GL_TEXTURE_2D,GL_RGBA8);
+                stale_ = true;
+            }
+            if (stale_) paint(gl,texture_->handle(),pixels_);
+            stale_ = false;
+            drawTexture(gl,state,GLuint(framebuffer),target);
+        }
+        // A covered screen is not drawn again until something else on it changes.
+        if (!running_ && display_) display_->releaseTargets();
+        QQuickOpenGLUtils::resetOpenGLState();
+    }
+    void releaseResources() override {
+        display_.reset(); texture_.reset(); program_.reset();
+        if (array_) { QOpenGLContext::currentContext()->extraFunctions()->glDeleteVertexArrays(1,&array_); array_ = 0; }
+        shown_ = 0;
+    }
+private:
+    // Upright, opaque and unclipped over the whole target.
+    bool coversTarget(const RenderState* state, QSize target) const {
+        if (inheritedOpacity() < 0.999 || state->stencilEnabled()) return false;
+        if (state->scissorEnabled() && !state->scissorRect().contains(QRect(QPoint(),target))) return false;
+        const auto matrix = *state->projectionMatrix() * *this->matrix();
+        const auto near = [&](QPointF corner, double x, double y) {
+            const auto mapped = matrix.map(corner);
+            return std::abs(mapped.x() - x) * target.width() < 0.1 && std::abs(mapped.y() - y) * target.height() < 0.1;
+        };
+        return near(rect_.topLeft(),-1,1) && near(rect_.topRight(),1,1) && near(rect_.bottomLeft(),-1,-1);
+    }
+    void paint(QOpenGLExtraFunctions& gl, GLuint framebuffer, QSize size) {
         bool drawn = false;
         if (channel_ && !failed_) {
-            try { drawn = draw(size); }
+            try { drawn = draw(framebuffer,size); }
             catch (const std::exception& error) {
                 failed_ = true; display_.reset();
                 if (channel_->failed) channel_->failed(QString::fromUtf8(error.what()));
             }
         }
-        framebufferObject()->bind();
-        if (!drawn) { gl.glClearColor(0,0,0,1); gl.glClear(GL_COLOR_BUFFER_BIT); }
-        // A covered screen keeps its picture (this framebuffer) and gives the rest back.
-        if (!running_ && display_) display_->releaseTargets();
-        // Development: touching $XDG_RUNTIME_DIR/ps3-xmb-dump saves each screen's next frame there.
-        if (drawn) {
-            const QDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR","/tmp"));
-            if (QFile::exists(runtime.filePath("ps3-xmb-dump"))) {
-                const auto name = runtime.filePath(QString("ps3-xmb-%1x%2.png").arg(size.width()).arg(size.height()));
-                if (!QFile::exists(name)) framebufferObject()->toImage().save(name);
-            }
+        gl.glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
+        if (!drawn) {
+            gl.glDisable(GL_SCISSOR_TEST);
+            gl.glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+            gl.glClearColor(0,0,0,1);
+            gl.glClear(GL_COLOR_BUFFER_BIT);
+            return;
         }
-        QQuickOpenGLUtils::resetOpenGLState();
+        // Development: touching $XDG_RUNTIME_DIR/ps3-xmb-dump saves each screen's next frame there.
+        const QDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR","/tmp"));
+        if (!QFile::exists(runtime.filePath("ps3-xmb-dump"))) return;
+        const auto name = runtime.filePath(QString("ps3-xmb-%1x%2.png").arg(size.width()).arg(size.height()));
+        if (QFile::exists(name)) return;
+        QImage image(size,QImage::Format_RGBX8888);
+        gl.glReadPixels(0,0,size.width(),size.height(),GL_RGBA,GL_UNSIGNED_BYTE,image.bits());
+        image.flipped(Qt::Vertical).save(name);
     }
-private:
-    bool draw(QSize size) {
+    void drawTexture(QOpenGLExtraFunctions& gl, const RenderState* state, GLuint framebuffer, QSize target) {
+        if (!program_) {
+            program_ = std::make_unique<QOpenGLShaderProgram>();
+            program_->addShaderFromSourceCode(QOpenGLShader::Vertex,"#version 430 core\n"
+                "uniform mat4 matrix; uniform vec2 size; out vec2 uv;\n"
+                "void main() { vec2 corner = vec2(gl_VertexID & 1,gl_VertexID >> 1); uv = vec2(corner.x,1.0 - corner.y);\n"
+                "gl_Position = matrix * vec4(corner * size,0.0,1.0); }\n");
+            program_->addShaderFromSourceCode(QOpenGLShader::Fragment,"#version 430 core\n"
+                "layout(binding=0) uniform sampler2D image; uniform float opacity; in vec2 uv; out vec4 colour;\n"
+                "void main() { colour = vec4(texture(image,uv).rgb,1.0) * opacity; }\n");
+            if (!program_->link()) qWarning("PS3 XMB background: %s",qUtf8Printable(program_->log()));
+            gl.glGenVertexArrays(1,&array_);
+        }
+        gl.glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
+        gl.glViewport(0,0,target.width(),target.height());
+        gl.glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        gl.glDisable(GL_DEPTH_TEST);
+        gl.glDisable(GL_CULL_FACE);
+        gl.glEnable(GL_BLEND);
+        gl.glBlendEquation(GL_FUNC_ADD);
+        gl.glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+        if (state->scissorEnabled()) {
+            const auto clip = state->scissorRect();
+            gl.glEnable(GL_SCISSOR_TEST);
+            gl.glScissor(clip.x(),clip.y(),clip.width(),clip.height());
+        } else gl.glDisable(GL_SCISSOR_TEST);
+        if (state->stencilEnabled()) {
+            gl.glEnable(GL_STENCIL_TEST);
+            gl.glStencilMask(0);
+            gl.glStencilFunc(GL_EQUAL,state->stencilValue(),0xff);
+            gl.glStencilOp(GL_KEEP,GL_KEEP,GL_KEEP);
+        } else gl.glDisable(GL_STENCIL_TEST);
+        program_->bind();
+        program_->setUniformValue("matrix",*state->projectionMatrix() * *matrix());
+        program_->setUniformValue("size",QVector2D(float(rect_.width()),float(rect_.height())));
+        program_->setUniformValue("opacity",float(inheritedOpacity()));
+        gl.glActiveTexture(GL_TEXTURE0);
+        gl.glBindTexture(GL_TEXTURE_2D,texture_->texture());
+        gl.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        gl.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        gl.glBindVertexArray(array_);
+        gl.glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        gl.glBindVertexArray(0);
+        program_->release();
+    }
+    bool draw(GLuint framebuffer, QSize size) {
         const double month = month_ > 0 ? month_ : LocalClock::month();
         const double hour = hour_ >= 0 ? hour_ : LocalClock::hour();
         std::shared_ptr<const OriginalSimulation::Frame> frame;
@@ -305,7 +404,7 @@ private:
             shown_ = id;
         }
         else if (!shown_) return false;
-        display_->render(framebufferObject()->handle(),size,framebufferObject()->texture());
+        display_->render(framebuffer,size);
         return true;
     }
     std::shared_ptr<XmbChannel> channel_;
@@ -315,30 +414,31 @@ private:
     double hour_ = -1;
     double monthShown_ = 0;
     double hourShown_ = 0;
-    bool failed_ = false, running_ = true;
+    bool failed_ = false, running_ = true, stale_ = true;   // stale_: the texture lacks the latest frame
     float sparkles_ = 1;
-    QRectF area_;
+    QRectF area_, rect_;
+    QSize pixels_;
+    std::unique_ptr<QOpenGLFramebufferObject> texture_;
+    std::unique_ptr<QOpenGLShaderProgram> program_;
+    GLuint array_ = 0;
+    int direct_ = 0;   // frames drawn into the window since the texture was last needed
     std::array<QPointF,4> corners_{};
 };
 }
 
-XmbItem::XmbItem(QQuickItem* parent) : QQuickFramebufferObject(parent) {
-    // The scene graph shows this framebuffer's first row at the top; the original passes render
-    // with OpenGL's bottom-up rows (as the preview's captures read them), so mirror it.
-    setMirrorVertically(true);
-}
+XmbItem::XmbItem(QQuickItem* parent) : QQuickItem(parent) { setFlag(ItemHasContents); }
 XmbItem::~XmbItem() { if (simulator_) simulator_->unsubscribe(this); }
 
-QQuickFramebufferObject::Renderer* XmbItem::createRenderer() const { return new XmbRenderer; }
-
-// The picture is opaque, so the scene graph need not blend it over what is behind.
-QSGNode* XmbItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData* data) {
-    auto* node = QQuickFramebufferObject::updatePaintNode(old,data);
-    if (auto* picture = dynamic_cast<QSGSimpleTextureNode*>(node); picture && picture->opaqueMaterial() &&
-            picture->opaqueMaterial()->flags().testFlag(QSGMaterial::Blending)) {
-        picture->opaqueMaterial()->setFlag(QSGMaterial::Blending,false);
-        picture->markDirty(QSGNode::DirtyMaterial);
+QSGNode* XmbItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
+    auto* node = static_cast<XmbNode*>(old);
+    const bool usable = window()->rendererInterface()->graphicsApi() == QSGRendererInterface::OpenGL;
+    if (static bool told = false; !usable && !told) {
+        told = true;
+        qWarning("PS3 XMB background: Qt Quick is not drawing with OpenGL here, so there is no picture");
     }
+    if (size().isEmpty() || !usable) { delete node; return nullptr; }
+    if (!node) node = new XmbNode;
+    node->synchronize(this);
     return node;
 }
 
@@ -419,12 +519,12 @@ void XmbItem::setSceneAxis(const QString& mode) {
 }
 
 void XmbItem::componentComplete() {
-    QQuickFramebufferObject::componentComplete();
+    QQuickItem::componentComplete();
     restart();
 }
 
 void XmbItem::geometryChange(const QRectF& next, const QRectF& previous) {
-    QQuickFramebufferObject::geometryChange(next,previous);
+    QQuickItem::geometryChange(next,previous);
     areaChanged();
 }
 
@@ -488,12 +588,34 @@ void XmbItem::areaChanged() {
     update();
 }
 
+// A widget turned on the desktop may clip its contents, which takes the stencil buffer. Plasma
+// stores each widget's place as "Applet-12:x,y,width,height,rotation;".
+static bool rotatedWidgets() {
+    QFile file(QStandardPaths::locate(QStandardPaths::GenericConfigLocation,"plasma-org.kde.plasma.desktop-appletsrc"));
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    for (const auto& line : file.readAll().split('\n')) {
+        if (!line.startsWith("ItemGeometries")) continue;
+        for (const auto& widget : line.mid(line.indexOf('=') + 1).split(';'))
+            if (const auto place = widget.split(','); place.size() > 4 && place[4].toDouble() != 0) return true;
+    }
+    return false;
+}
+
 void XmbItem::itemChange(ItemChange change, const ItemChangeData& data) {
-    QQuickFramebufferObject::itemChange(change,data);
+    QQuickItem::itemChange(change,data);
     if (change != ItemSceneChange) return;
     for (const auto& connection : layoutConnections_) QObject::disconnect(connection);
     layoutConnections_.clear();
     if (!data.window) return;
+    if (trimWindow_ && !data.window->handle() && !data.window->isSceneGraphInitialized() && !rotatedWidgets()) {
+        auto format = data.window->requestedFormat();
+        format.setDepthBufferSize(0);
+        format.setStencilBufferSize(0);
+        data.window->setFormat(format);
+        auto configuration = data.window->graphicsConfiguration();
+        configuration.setDepthBufferFor2D(false);
+        data.window->setGraphicsConfiguration(configuration);
+    }
     // Any change to the desktop layout (screens added, removed, moved, resized, rescaled)
     // re-places every screen, so watch them all.
     const auto watchAll = [this] {

@@ -36,6 +36,7 @@ WallpaperItem {
 
     XmbBackground {
         anchors.fill: parent
+        trimWindow: true
         preset: XmbSettings.preset
         month: XmbSettings.month
         hour: XmbSettings.hour
