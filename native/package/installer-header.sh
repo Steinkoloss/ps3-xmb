@@ -1,9 +1,7 @@
 #!/bin/sh
 # PS3 XMB wallpaper for KDE Plasma 6 (GPL-2.0-or-later). Run this file to install it:
-#   sh ps3-xmb-installer.run                  downloads Sony's free PS3 system software
-#                                             (about 200 MB) and takes the renderer's data
-#   sh ps3-xmb-installer.run PS3UPDAT.PUP     uses an update file you already have
-# No Sony files are included. Needs Plasma 6, Qt @QT_VERSION@ or newer, python3, openssl.
+#   sh ps3-xmb-installer.run
+# Everything needed to run is included. Needs Plasma 6 and Qt @QT_VERSION@ or newer.
 set -e
 need=@QT_VERSION@
 qt_version() {   # from the real file name of libQt6Core.so.6 (libQt6Core.so.6.9.1)
@@ -19,8 +17,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 line=$(awk '/^__PAYLOAD_BELOW__$/ { print NR + 1; exit }' "$0")
 tail -n +"$line" "$0" | tar -xzf - -C "$work"
-firmware=
-[ -n "$1" ] && firmware=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-sh "$work/setup.sh" "$work/module" "$work/package" "$work/tools" $firmware
+sh "$work/setup.sh" "$work/module" "$work/package" "$work/data"
 exit 0
 __PAYLOAD_BELOW__

@@ -2,31 +2,28 @@
 # Install the PS3 XMB wallpaper for the current user (KDE Plasma 6), from a built module.
 # Used by ../../install.sh (source checkout) and by the self-extracting installer.
 #
-#   setup.sh MODULE_DIR PACKAGE_DIR TOOLS_DIR [PS3UPDAT.PUP]
+#   setup.sh MODULE_DIR PACKAGE_DIR DATA_DIR
 #
-#   data    -> ~/.local/share/ps3-xmb    taken from Sony's update (downloaded unless given)
+#   data    -> ~/.local/share/ps3-xmb
 #   module  -> ~/.local/lib/qt6/qml/PS3Xmb
 #   package -> ~/.local/share/plasma/wallpapers/org.ps3xmb.waves
 #   env     -> ~/.config/environment.d/ps3-xmb.conf (module path for the plasmashell service)
 # PS3_XMB_KEEP_WALLPAPER=1 installs without switching the screens to it.
 set -e
-module=$1 package=$2 tools=$3 firmware=$4
+module=$1 package=$2 source_data=$3
 data=${XDG_DATA_HOME:-$HOME/.local/share}/ps3-xmb
 qml=$HOME/.local/lib/qt6/qml
 
 fail() { echo "PS3 XMB: $*" >&2; exit 1; }
 [ -f "$module/libmoyou-qml.so" ] || fail "no built module in $module"
+[ -f "$source_data/cpu/renderer-image.bin" ] || fail "no renderer data in $source_data"
 command -v kpackagetool6 >/dev/null 2>&1 || fail "KDE Plasma 6 is required (kpackagetool6 not found)"
-command -v python3 >/dev/null 2>&1 || fail "python3 is required"
-python3 -c "import cryptography" 2>/dev/null || command -v openssl >/dev/null 2>&1 ||
-    fail "the openssl command (or Python's cryptography) is required"
 
-if [ -n "$firmware" ]; then
-    [ -f "$firmware" ] || fail "no such file: $firmware"
-    python3 "$tools/import_data.py" "$firmware" --output "$data"
-elif [ ! -f "$data/cpu/renderer-image.bin" ]; then
-    python3 "$tools/import_data.py" --output "$data"
-fi
+mkdir -p "$(dirname "$data")"
+rm -rf "$data.new"
+cp -r "$source_data" "$data.new"
+rm -rf "$data"
+mv "$data.new" "$data"
 
 mkdir -p "$qml"
 rm -rf "$qml/PS3Xmb"

@@ -2,7 +2,7 @@
 #   ps3-xmb-installer.run  Linux, KDE Plasma 6 (built on Ubuntu 26.04 LTS: its Qt and glibc are
 #                          the minimum the installer needs)
 #   ps3-xmb-*.pkg.tar.zst  Arch Linux package (packaging/aur, built from the tagged commit)
-#   PS3-XMB-Setup.exe      Windows 10/11 x64 (MSYS2 UCRT64 Qt, embeddable Python, Inno Setup)
+#   PS3-XMB-Setup.exe      Windows 10/11 x64 (MSYS2 UCRT64 Qt, Inno Setup)
 name: Installer
 on:
   push:
@@ -19,15 +19,17 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git ca-certificates \
+            build-essential cmake ninja-build git ca-certificates python3 openssl \
             qt6-base-dev qt6-declarative-dev libgl-dev libopengl-dev
       - uses: actions/checkout@v4
       - name: Build
         run: |
           cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target moyou-qml
+      - name: Bundle renderer data
+        run: python3 native/tools/import_data.py --output build/data
       - name: Package
-        run: native/package/make-installer.sh build ps3-xmb-installer.run
+        run: native/package/make-installer.sh build build/data ps3-xmb-installer.run
       - uses: actions/upload-artifact@v4
         with:
           name: ps3-xmb-installer
@@ -43,7 +45,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Build dependencies
-        run: pacman -Syu --noconfirm --needed git cmake ninja qt6-base qt6-declarative python
+        run: pacman -Syu --noconfirm --needed git cmake ninja qt6-base qt6-declarative python openssl
       - uses: actions/checkout@v4
       - name: Build, install and load the package
         run: |
@@ -82,7 +84,7 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -static -I native/windows native/dev/desktop_state_check.cpp -ldwmapi -lole32 -luuid -o build/desktop_state_check.exe
       - name: Deploy
         run: |
-          mkdir -p dist/tools
+          mkdir -p dist
           cp build/ps3-xmb.exe LICENSE dist/
           windeployqt6 --release --no-translations --no-system-d3d-compiler --no-opengl-sw dist/ps3-xmb.exe
           # MinGW and Qt dependency DLLs (twice: the plugins' own dependencies too)
@@ -90,13 +92,11 @@ jobs:
             find dist -name '*.exe' -o -name '*.dll' | xargs ldd | awk '/ucrt64/ {print $3}' | sort -u |
               xargs -r -I{} cp -n {} dist/
           done
-          for file in import_data.py import_firmware.py renderer_image.py translate_shaders.py sce.py qrc.py \
-              cg.py glsl_common.py glsl_fragment.py glsl_vertex.py firmware_inputs.json; do
-            cp native/tools/$file dist/tools/
-          done
-          curl -sSfL -o python.zip https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
-          unzip -q python.zip -d dist/python
-          du -sh dist
+      - name: Bundle renderer data
+        shell: pwsh
+        run: |
+          python native\tools\import_data.py --output dist\data
+          if ($LASTEXITCODE) { throw "import failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: ps3-xmb-windows
@@ -117,10 +117,7 @@ jobs:
           # Pause checks against the real desktop (covered screens, lock, power).
           build\desktop_state_check.exe
           if ($LASTEXITCODE) { throw "desktop state check failed" }
-          # The first start as a user sees it: firmware from Sony, then the app behind the icons.
           $data = "$env:LOCALAPPDATA\ps3-xmb"
-          test\python\python.exe test\tools\import_data.py --output $data
-          if ($LASTEXITCODE) { throw "import failed" }
           Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Id, SessionId | Format-Table
           # In a normal window first, then attached behind the icons as users get it.
           foreach ($mode in @('window', 'desktop')) {

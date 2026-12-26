@@ -5,8 +5,8 @@ PS3 home menu) as a **live desktop wallpaper** for **Windows 10/11** and **KDE P
 Linux. It changes colour with the month and with the time of day, exactly like the console.
 
 This is not a video loop or a remake: the PS3's own renderer (firmware 4.93) is reimplemented
-in native code and runs the original shaders, parameters and wave simulation, taken from Sony's
-free PS3 system software when you install. Nothing is redrawn by hand: replaying a frame captured
+in native code and runs the original shaders, parameters and wave simulation, bundled directly
+in the release installers. Nothing is redrawn by hand: replaying a frame captured
 from the real XMB gives the same picture (99.9% of colour values within 2/255). It is light on the CPU: about a tenth
 of one core for a 1080p screen at 60 fps on a Ryzen 7 5700X3D, and next to nothing while a
 maximized or fullscreen window covers it.
@@ -19,11 +19,10 @@ maximized or fullscreen window covers it.
 
 Download `PS3-XMB-Setup.exe` from the [latest release](https://github.com/Steinkoloss/ps3-xmb/releases/latest)
 and run it (no administrator rights needed). Windows may say "Windows protected your PC" because
-the installer isn't code-signed: click **More info**, then **Run anyway**. On first start the app
-asks to download Sony's PS3 system software (about 200 MB, from Sony) and takes the renderer's
-data from it, then draws the background behind the desktop icons across all monitors and starts
-with Windows. It pauses on its own when nobody can see it move: windows cover every screen, the PC
-is locked, or the displays are off. Hovering over the tray icon shows why it is paused.
+the installer isn't code-signed: click **More info**, then **Run anyway**. Everything needed is
+included in the installer — it draws the background behind the desktop icons across all monitors
+and starts with Windows. It pauses on its own when nobody can see it move: windows cover every
+screen, the PC is locked, or the displays are off. Hovering over the tray icon shows why it is paused.
 
 Double-click the tray icon (or right-click it and choose Settings) for month colour, time of day,
 sparkles (how many, and how bright), whether the cursor moves them (off matches the console), frame
@@ -46,12 +45,9 @@ and run it:
 sh ps3-xmb-installer.run
 ```
 
-It needs Qt 6.10 or newer, `python3` and `openssl` (preinstalled on most desktops). The
-installer downloads Sony's free PS3 system software update (about 200 MB) directly from Sony,
-takes the renderer's shaders, parameters and textures out of it into `~/.local/share/ps3-xmb`
-(every file checked by SHA-256), deletes the download, installs the wallpaper and switches every
-screen to it. Already have `PS3UPDAT.PUP` (4.93)? `sh ps3-xmb-installer.run PS3UPDAT.PUP` uses
-it instead. Set `PS3_XMB_KEEP_WALLPAPER=1` to install without switching.
+It needs Qt 6.10 or newer (preinstalled on most Plasma 6 desktops). Everything needed is included
+in the installer: it installs the wallpaper and switches every screen to it. Set
+`PS3_XMB_KEEP_WALLPAPER=1` to install without switching.
 
 On Arch Linux you can install it as a package instead (use one or the other, not both). Download
 `ps3-xmb-*-x86_64.pkg.tar.zst` from the [latest release](https://github.com/Steinkoloss/ps3-xmb/releases/latest),
@@ -59,13 +55,9 @@ then:
 
 ```bash
 sudo pacman -U ps3-xmb-*-x86_64.pkg.tar.zst
-ps3-xmb-import
 ```
 
-`ps3-xmb-import` does the download from Sony described above. Then pick **PS3 XMB Waves** in
-Desktop and Wallpaper; restart Plasma if it isn't listed.
-
-None of Sony's files are part of this project.
+Then pick **PS3 XMB Waves** in Desktop and Wallpaper; restart Plasma if it isn't listed.
 
 ### From source
 

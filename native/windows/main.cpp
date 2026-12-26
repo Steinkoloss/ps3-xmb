@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PS3 XMB wallpaper as a standalone app: one OpenGL window spanning every monitor, placed
 // behind the desktop icons on Windows (the WorkerW layer that Explorer paints the wallpaper
-// in), with a tray icon and a settings window. On first start it imports the renderer's data from Sony's PS3 system
-// software (downloaded from Sony unless a PS3UPDAT.PUP is given) with the bundled Python.
-//   ps3-xmb [--window] [--settings] [--import PS3UPDAT.PUP] [--snapshot frame.png]
+// in), with a tray icon and a settings window. Reads renderer data bundled in ./data or from
+// the user's data directory.
+//   ps3-xmb [--window] [--settings] [--snapshot frame.png]
 // It needs OpenGL 4.3 from the graphics driver and says so when the driver has less.
 #include "OriginalScene.h"
 #include "Autostart.h"
@@ -16,14 +16,10 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
-#include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QEventLoop>
-#include <QFileDialog>
-#include <QHBoxLayout>
-#include <QLabel>
 #include <QLockFile>
 #include <QMenu>
 #include <QMessageBox>
@@ -33,18 +29,14 @@
 #include <QOpenGLWindow>
 #include <QPainter>
 #include <QPainterPath>
-#include <QProcess>
-#include <QProgressBar>
-#include <QPushButton>
-#include <QRegularExpression>
 #include <QScreen>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QSysInfo>
 #include <QSystemTrayIcon>
 #include <QTime>
 #include <QTimer>
-#include <QVBoxLayout>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -58,7 +50,12 @@ namespace {
 QString dataDirectory() {
     return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)).filePath("ps3-xmb");
 }
-bool imported() { return QFile::exists(QDir(dataDirectory()).filePath("cpu/renderer-image.bin")); }
+bool hasData(const QString& dir) { return QFile::exists(QDir(dir).filePath("cpu/renderer-image.bin")); }
+QString assetDirectory() {
+    const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath("data");
+    if (hasData(bundled)) return bundled;
+    return dataDirectory();
+}
 double hourNow() { return QTime::currentTime().msecsSinceStartOfDay() / 3.6e6; }
 
 // Qt messages and errors go to ps3-xmb.log in the data directory (for problem reports).
@@ -287,71 +284,6 @@ private:
     double hour_ = -1;
 };
 
-// First start: take the renderer's data from Sony's PS3 system software with the bundled
-// importer (tools/import_data.py) and Python.
-class ImportDialog final : public QDialog {
-public:
-    explicit ImportDialog(QString firmware) {
-        setWindowTitle("PS3 XMB");
-        auto* layout = new QVBoxLayout(this);
-        text_ = new QLabel(firmware.isEmpty()
-            ? "The wallpaper is drawn by the PS3's own renderer, so it needs a few files from Sony's free\n"
-              "PS3 system software. Download it from Sony now (about 200 MB, deleted afterwards)?"
-            : "Importing the renderer's data from " + firmware + "...");
-        layout->addWidget(text_);
-        progress_ = new QProgressBar;
-        progress_->setRange(0, 100);
-        progress_->hide();
-        layout->addWidget(progress_);
-        auto* buttons = new QHBoxLayout;
-        download_ = new QPushButton("Download from Sony");
-        auto* choose = new QPushButton("Use a PS3UPDAT.PUP...");
-        cancel_ = new QPushButton("Cancel");
-        buttons->addWidget(download_); buttons->addWidget(choose); buttons->addStretch(); buttons->addWidget(cancel_);
-        layout->addLayout(buttons);
-        connect(download_, &QPushButton::clicked, this, [this] { start(QString()); });
-        connect(choose, &QPushButton::clicked, this, [this] {
-            const auto file = QFileDialog::getOpenFileName(this, "PS3 system software", QString(), "PS3UPDAT.PUP (*.PUP *.pup)");
-            if (!file.isEmpty()) start(file);
-        });
-        connect(cancel_, &QPushButton::clicked, this, [this] { process_.kill(); reject(); });
-        connect(&process_, &QProcess::readyReadStandardOutput, this, [this] { output(process_.readAllStandardOutput()); });
-        connect(&process_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-            if (status == QProcess::NormalExit && code == 0 && imported()) { accept(); return; }
-            text_->setText("The import failed:\n" + QString::fromUtf8(process_.readAllStandardError()).trimmed().right(600));
-            download_->setEnabled(true);
-        });
-        if (!firmware.isEmpty()) QTimer::singleShot(0, this, [this, firmware] { start(firmware); });
-    }
-private:
-    void start(const QString& firmware) {
-        const QDir app(QCoreApplication::applicationDirPath());
-#ifdef _WIN32
-        const QString python = app.filePath("python/python.exe");
-#else
-        const QString python = "python3";
-#endif
-        QStringList arguments{app.filePath("tools/import_data.py")};
-        if (!firmware.isEmpty()) arguments << firmware;
-        arguments << "--output" << dataDirectory();
-        download_->setEnabled(false);
-        progress_->show();
-        text_->setText("Starting...");
-        process_.start(python, arguments);
-    }
-    void output(const QByteArray& bytes) {
-        for (const auto& part : QString::fromUtf8(bytes).split(QRegularExpression("[\r\n]"), Qt::SkipEmptyParts)) {
-            const auto percent = QRegularExpression("(\\d+)%").match(part);
-            if (percent.hasMatch()) progress_->setValue(percent.captured(1).toInt());
-            text_->setText(part.trimmed());
-        }
-    }
-    QLabel* text_;
-    QProgressBar* progress_;
-    QPushButton *download_, *cancel_;
-    QProcess process_;
-};
-
 QIcon trayIcon() {
     QPixmap pixmap(64, 64);
     pixmap.fill(Qt::transparent);
@@ -430,7 +362,6 @@ int main(int argc, char** argv) {
     parser.setApplicationDescription("PS3 XMB wave background as the desktop wallpaper.");
     parser.addHelpOption();
     parser.addOptions({{"window", "Show in a normal window instead of behind the desktop icons"},
-                       {"import", "Import from this PS3UPDAT.PUP instead of downloading", "file"},
                        {"settings", "Open the settings window"},
                        {"snapshot", "Testing: save the 300th frame to this PNG file and quit", "file"}});
     parser.process(application);
@@ -447,14 +378,23 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!imported() || parser.isSet("import")) {
-        ImportDialog dialog(parser.value("import"));
-        if (dialog.exec() != QDialog::Accepted) return 0;
-#ifdef _WIN32
-        if (!startsWithWindows()) setStartWithWindows(true);   // default on, switch off in the settings
-#endif
+    const QString assets = assetDirectory();
+    if (!hasData(assets)) {
+        const QString message = "The wallpaper's data files are missing. Reinstall PS3 XMB.";
+        qCritical("%s (looked in %s and %s)", qPrintable(message),
+                  qPrintable(QDir(QCoreApplication::applicationDirPath()).filePath("data")),
+                  qPrintable(dataDirectory()));
+        QMessageBox::critical(nullptr, "PS3 XMB", message);
+        return 1;
     }
 #ifdef _WIN32
+    {
+        QSettings settings("PS3 XMB", "PS3 XMB");
+        if (!settings.value("AutostartInitialized").toBool()) {
+            if (!startsWithWindows()) setStartWithWindows(true);   // default on, switch off in the settings
+            settings.setValue("AutostartInitialized", true);
+        }
+    }
     autostartEntry().update(programPath());
     qInfo("Start with Windows: %s", startsWithWindows() ? "on" : "off");
     if (!parser.isSet("window") && !parser.isSet("snapshot")) waitForExplorer();
@@ -486,7 +426,7 @@ int main(int argc, char** argv) {
     }
 
     qInfo("Creating the wallpaper window");
-    Wallpaper wallpaper(dataDirectory(), parser.value("snapshot"));
+    Wallpaper wallpaper(assets, parser.value("snapshot"));
     const QRect desktop = virtualDesktop();
 #ifdef _WIN32
     const auto layer = parser.isSet("window") ? DesktopLayer{} : desktopLayer();
